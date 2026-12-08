@@ -732,16 +732,19 @@ async def api_relocate(request: Request):
     return JSONResponse({"ok": True, "dst": dst_rel})
 
 async def api_duplicates(request: Request):
-    """Serve Tier-2 visual near-duplicate clusters from duplicates.json (live-filtered to existing files)."""
+    """Serve visual duplicate clusters from duplicates.json (live-filtered against index.sqlite to avoid Google Drive EDEADLK)."""
     limit = max(1, min(50, int(request.query_params.get("limit", "20"))))
     offset = max(0, int(request.query_params.get("offset", "0")))
     if not DUP_PATH.exists():
         return JSONResponse({"total": 0, "clusters": [], "generated_at": ""})
 
     data = json.loads(DUP_PATH.read_text(encoding="utf-8"))
+    conn = get_db()
+    live_paths = {r[0] for r in conn.execute("SELECT rel_path FROM images").fetchall()}
+    conn.close()
     active = []
     for c in data.get("near_clusters", []):
-        existing = [it for it in c.get("items", []) if (ROOT / it["rel_path"]).is_file()]
+        existing = [it for it in c.get("items", []) if it["rel_path"] in live_paths]
         if len(existing) >= 2:
             active.append({
                 "clip_sim": c.get("clip_sim", 0),
@@ -769,7 +772,7 @@ async def api_duplicates_resolve(request: Request):
     with DUP_LOG.open("a", encoding="utf-8") as lf:
         for rel in remove_list:
             src = (ROOT / rel).resolve()
-            if not str(src).startswith(str(ROOT)) or not src.is_file():
+            if not str(src).startswith(str(ROOT)) or not os.path.lexists(src):
                 continue
             dst = dup_dir / src.name
             if dst.exists():
