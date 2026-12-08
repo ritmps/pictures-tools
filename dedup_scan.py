@@ -140,14 +140,17 @@ def main():
         if ra != rb:
             parent[ra] = rb
 
+    nodes = set()
     edge_dist = {}
     for p1, p2, dist in edges:
+        nodes.add(p1)
+        nodes.add(p2)
         union(p1, p2)
         k = (p1, p2) if p1 < p2 else (p2, p1)
         edge_dist[k] = dist
 
     comps = collections.defaultdict(list)
-    for rp in parent:
+    for rp in nodes:
         comps[find(rp)].append(rp)
 
     clusters = []
