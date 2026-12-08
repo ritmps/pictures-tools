@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.venv/
+.DS_Store
+logs/
+thumbs/
+*.sqlite
+*.npz
+duplicates.json
+gdrive-hydrate

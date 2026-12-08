@@ -1,0 +1,21 @@
+[project]
+name = "pictures-tools"
+version = "0.1.0"
+description = "Local visual-reference library curation, CLIP semantic search, and 2AFC exploration toolkit."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "imagehash",
+    "numpy",
+    "open-clip-torch",
+    "pillow",
+    "pillow-heif",
+    "starlette",
+    "torch",
+    "uvicorn",
+]
+
+[project.optional-dependencies]
+vlm = [
+    "mlx-vlm",
+]
