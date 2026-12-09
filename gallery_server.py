@@ -2048,7 +2048,7 @@ async function loadMisfiled(reset=false) {
     ).join("");
     row.innerHTML = `
       <div>
-        <img src="/thumbs/${item.thumb_name}" style="width:100%;max-height:170px;object-fit:contain;border-radius:8px;background:#090b0e;" />
+        <img class="mf-thumb" src="/thumbs/${item.thumb_name}" title="Click to inspect full-res" style="width:100%;max-height:170px;object-fit:contain;border-radius:8px;background:#090b0e;cursor:pointer;" />
         <div class="sub" style="margin-top:4px;white-space:normal;word-break:break-all;">${item.filename}</div>
       </div>
       <div style="display:flex;flex-direction:column;gap:7px;">
@@ -2058,9 +2058,11 @@ async function loadMisfiled(reset=false) {
           <select style="width:155px;" onchange="populateSubfolderSelect(this, misfiledState.folderTree)">${bucketOpts}</select>
           <select style="flex:1;min-width:180px;"><option value="">Subfolder...</option></select>
           <button class="btn sec" onclick="const s=this.previousElementSibling.value; if(s) relocateItem(this, ${JSON.stringify(item.rel_path).replace(/"/g,'&quot;')}, s)">Move</button>
+          <button class="btn sec" onclick="fetch('/api/reveal?rel_path=' + encodeURIComponent(${JSON.stringify(item.rel_path).replace(/"/g,'&quot;')}), {method:'POST'})">Show in Finder</button>
           <button class="btn sec" onclick="this.closest('div[style*=grid-template-columns]').remove()">Keep where it is</button>
         </div>
       </div>`;
+    row.querySelector(".mf-thumb").onclick = () => openModal(item);
     list.appendChild(row);
   }
   misfiledState.offset += data.items.length;
