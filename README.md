@@ -32,6 +32,7 @@ Scripts, logs, and local visual-search/curation tools for the personal visual re
   - Runs `mlx-community/Qwen2.5-VL-7B-Instruct-4bit` locally on Apple Silicon.
   - Writes lossless XMP/IPTC (`XMP:Creator`, `XMP:Title`, `XMP:Description`, `XMP:Subject`, `IPTC:Keywords`), preserving existing fields and merging keywords.
   - Renames **generic filenames only** to `<short-slug>.<ext>`. Resumable via `logs/semantic_applied_<subdir>.jsonl`.
+- `ingest_pipeline.py <subdir> [--dry-run] [--hydrate] [--tag] [--embed] [--dedup] [--all] [--force-thumbs]` — Unified post-dump meta-script: normalizes extensions (`.jpeg`/`.jpg.jpeg` → `.jpg`, lowercase), sniffs extensionless files (appending canonical ext, moving exact sibling dups → `_Inbox/_Duplicates/`, broken HTML/Safari `bplist` stubs → `_Inbox/_Broken/`), converts non-XMP `.bmp`/`.pict` → lossless `.png`, and optionally runs VLM tagging, indexing, CLIP embedding, and dedup.
 - `build_index.py <subdir> [--force-thumbs]` — Incrementally updates `~/.cache/pictures-index/index.sqlite` and EXIF-transposed WebP thumbnails.
 - `embed_index.py` — Computes CLIP (`ViT-B-32`) visual embeddings on MPS and updates `folder_centroids.npz`.
 - `dedup_scan.py` — Scans for exact SHA-256 and perceptual pHash duplicate clusters (`duplicates.json`).
@@ -45,6 +46,8 @@ Scripts, logs, and local visual-search/curation tools for the personal visual re
 ## Quick Commands
 ```bash
 va pictures-tools
+python _Tools/ingest_pipeline.py _Inbox --dry-run   # preview post-dump hygiene
+python _Tools/ingest_pipeline.py Art/Artists --all  # full hygiene -> tag -> index -> embed -> dedup
 python _Tools/build_index.py Art/Artists
 python _Tools/embed_index.py
 python _Tools/gallery_server.py          # -> http://127.0.0.1:8765
