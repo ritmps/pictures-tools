@@ -130,7 +130,12 @@ def make_thumb(src: Path, thumb_path: Path, max_w: int = 480, force: bool = Fals
                     arr = np.clip((arr - lo) / (hi - lo) * 255.0, 0, 255).astype(np.uint8) if hi > lo else np.zeros_like(arr, dtype=np.uint8)
                     rgb = Image.fromarray(arr).convert("RGB")
                 else:
-                    rgb = im.convert("RGB")
+                    if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+                        rgba = im.convert("RGBA")
+                        bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                        rgb = Image.alpha_composite(bg, rgba).convert("RGB")
+                    else:
+                        rgb = im.convert("RGB")
                 if w > max_w:
                     new_h = max(1, int(h * (max_w / w)))
                     rgb = rgb.resize((max_w, new_h), Image.Resampling.LANCZOS)
