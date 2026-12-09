@@ -289,7 +289,7 @@ def to_display_rgb(im: Image.Image) -> Image.Image:
 async def serve_raw(request: Request):
     rel_path = request.path_params["rel_path"]
     p = (ROOT / rel_path).resolve()
-    if not str(p).startswith(str(ROOT)) or not p.is_file():
+    if not str(p).startswith(str(ROOT)) or not os.path.lexists(p):
         raise HTTPException(404)
     # Auto-hydrate on demand if cloud-only so full-res lightbox never hits EDEADLK
     try:
@@ -298,8 +298,14 @@ async def serve_raw(request: Request):
             hydrate = Path.home() / ".venvs" / "pictures-tools" / "bin" / "gdrive-hydrate"
             if hydrate.exists():
                 subprocess.run([str(hydrate), "--timeout", "15", str(p)], capture_output=True)
+        # Re-check readability after hydration attempt
+        st2 = p.lstat()
+        if st2.st_size > 0 and st2.st_blocks == 0:
+            raise HTTPException(503, "File is cloud-only and could not be hydrated")
+    except HTTPException:
+        raise
     except OSError:
-        pass
+        raise HTTPException(503, "File temporarily unavailable (Google Drive EDEADLK)")
     # Transcode browser-unfriendly formats (TIFF, HEIC, 16-bit) on-the-fly to clean 8-bit JPEG
     if p.suffix.lower() in (".tif", ".tiff", ".heic", ".avif"):
         try:
@@ -312,6 +318,11 @@ async def serve_raw(request: Request):
                 return Response(content=buf.getvalue(), media_type="image/jpeg")
         except Exception:
             pass
+    try:
+        with p.open("rb") as _chk:
+            _chk.read(1)
+    except OSError:
+        raise HTTPException(503, "File temporarily unavailable")
     return FileResponse(p)
 
 async def api_similar(request: Request):
@@ -1521,13 +1532,31 @@ async function loadImages(reset=false) {
   }
 }
 
+function encodeRelPath(rel) {
+  return (rel || "").split("/").map(encodeURIComponent).join("/");
+}
+let _modalSeq = 0;
 function openModal(item) {
   state.currentItem = item;
-  document.getElementById("mImg").src = "/raw/" + encodeURI(item.rel_path);
+  const seq = ++_modalSeq;
+  const imgEl = document.getElementById("mImg");
+  const pathEl = document.getElementById("mPath");
+  const thumbUrl = item.thumb_name ? ("/thumbs/" + item.thumb_name) : "";
+  const rawUrl = "/raw/" + encodeRelPath(item.rel_path);
+  if (thumbUrl) imgEl.src = thumbUrl;
+  pathEl.textContent = item.rel_path;
+  const loader = new Image();
+  loader.onload = () => { if (seq === _modalSeq) imgEl.src = rawUrl; };
+  loader.onerror = () => {
+    if (seq === _modalSeq) {
+      if (thumbUrl) imgEl.src = thumbUrl;
+      pathEl.textContent = item.rel_path + " (cached preview — full-res cloud-only)";
+    }
+  };
+  loader.src = rawUrl;
   document.getElementById("mTitle").textContent = item.title || item.filename;
   document.getElementById("mArtist").textContent = [item.artist, item.medium, item.era, item.width ? `${item.width}×${item.height}` : ""].filter(Boolean).join(" · ");
   document.getElementById("mDesc").textContent = item.description || "(not yet tagged)";
-  document.getElementById("mPath").textContent = item.rel_path;
   const mt = document.getElementById("mTags");
   mt.innerHTML = "";
   for (const k of (item.keywords || "").split(",").map(x=>x.trim()).filter(Boolean)) {
