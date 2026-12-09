@@ -354,11 +354,18 @@ async def api_similar(request: Request):
 async def api_reveal(request: Request):
     rel_path = request.query_params.get("rel_path", "")
     p = (ROOT / rel_path).resolve()
-    if not str(p).startswith(str(ROOT)) or not p.exists():
-        raise HTTPException(404)
+    if not str(p).startswith(str(ROOT)):
+        raise HTTPException(404, "Invalid path")
+    target = p if os.path.lexists(p) else (p.parent if os.path.lexists(p.parent) else None)
+    if target is None:
+        raise HTTPException(404, f"Not found on disk: {rel_path}")
     if sys.platform == "darwin":
-        subprocess.Popen(["open", "-R", str(p)])
-    return JSONResponse({"ok": True})
+        if target == p:
+            subprocess.run(["open", "-R", str(p)], check=False)
+        else:
+            subprocess.run(["open", str(target)], check=False)
+        subprocess.Popen(["open", "-a", "Finder"])
+    return JSONResponse({"ok": True, "revealed": str(target.relative_to(ROOT)), "fallback_parent": target != p})
 
 async def api_inbox(request: Request):
     """Return a batch of _Inbox images with top-3 CLIP suggested folders & nearest visual neighbors."""
@@ -1587,7 +1594,13 @@ async function refileFromModal() {
 function closeModal() { document.getElementById("modal").classList.remove("open"); }
 document.getElementById("modal").onclick = closeModal;
 document.addEventListener("keydown", e => { if (e.key === "Escape") closeModal(); });
-document.getElementById("mReveal").onclick = () => fetch("/api/reveal?rel_path=" + encodeURIComponent(state.currentItem.rel_path), {method:"POST"});
+async function revealInFinder(relPath) {
+  const r = await fetch("/api/reveal?rel_path=" + encodeURIComponent(relPath), {method:"POST"});
+  if (!r.ok) {
+    alert("Show in Finder failed: " + await r.text());
+  }
+}
+document.getElementById("mReveal").onclick = () => state.currentItem && revealInFinder(state.currentItem.rel_path);
 
 let activeTab = "gallery";
 function onFilterChange() {
@@ -2058,7 +2071,7 @@ async function loadMisfiled(reset=false) {
           <select style="width:155px;" onchange="populateSubfolderSelect(this, misfiledState.folderTree)">${bucketOpts}</select>
           <select style="flex:1;min-width:180px;"><option value="">Subfolder...</option></select>
           <button class="btn sec" onclick="const s=this.previousElementSibling.value; if(s) relocateItem(this, ${JSON.stringify(item.rel_path).replace(/"/g,'&quot;')}, s)">Move</button>
-          <button class="btn sec" onclick="fetch('/api/reveal?rel_path=' + encodeURIComponent(${JSON.stringify(item.rel_path).replace(/"/g,'&quot;')}), {method:'POST'})">Show in Finder</button>
+          <button class="btn sec" onclick="revealInFinder(${JSON.stringify(item.rel_path).replace(/"/g,'&quot;')})">Show in Finder</button>
           <button class="btn sec" onclick="this.closest('div[style*=grid-template-columns]').remove()">Keep where it is</button>
         </div>
       </div>`;
