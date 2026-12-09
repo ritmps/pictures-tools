@@ -175,6 +175,10 @@ async def api_images(request: Request):
     include_subs = qp.get("subfolders", "0") == "1"
     tag = qp.get("tag", "")
     similar_to = qp.get("similar_to", "").strip()
+    try:
+        min_sim = max(0.0, min(0.99, float(qp.get("min_sim", "0") or 0)))
+    except ValueError:
+        min_sim = 0.0
     limit = max(1, min(500, int(qp.get("limit", "120"))))
     offset = max(0, int(qp.get("offset", "0")))
     try:
@@ -191,8 +195,76 @@ async def api_images(request: Request):
             return item_folder == f or item_folder.startswith(f + "/")
         return item_folder == f
 
-    # First-class "More Like This" visual neighborhood filter (composes with folder, tag, q, Brainstorm seed, infinite scroll)
+    # First-class "More Like This" filter:
+    #   mode == "visual" -> CLIP cosine similarity
+    #   mode == "fts"    -> Keyword / Tag metadata overlap (Jaccard over keywords + artist + medium + era)
+    # Composes with min_sim slider, folder, tag, q, Brainstorm seed, and infinite scroll.
     if similar_to:
+        if mode == "fts":
+            src_row = conn.execute(
+                "SELECT rel_path, artist, medium, era, keywords FROM images WHERE rel_path = ?",
+                (similar_to,),
+            ).fetchone()
+            if not src_row:
+                conn.close()
+                return JSONResponse({"total": 0, "items": []})
+            def _tok_set(r):
+                s = {k.strip().lower() for k in (r["keywords"] or "").split(",") if k.strip()}
+                for field in ("artist", "medium", "era"):
+                    v = (r[field] or "").strip().lower()
+                    if v:
+                        s.add(f"{field}:{v}")
+                return s
+            src_toks = _tok_set(src_row)
+            if not src_toks:
+                conn.close()
+                return JSONResponse({"total": 0, "items": []})
+
+            where_k, params_k = ["rel_path != ?"], [similar_to]
+            if q.strip():
+                tokens = [t.replace('"', "") for t in q.strip().split() if t.strip()]
+                if tokens:
+                    where_k.append("rowid IN (SELECT rowid FROM images_fts WHERE images_fts MATCH ?)")
+                    params_k.append(" AND ".join(f'"{t}"*' for t in tokens))
+            if folder.strip():
+                f = folder.strip()
+                if include_subs:
+                    where_k.append("(folder = ? OR folder LIKE ?)")
+                    params_k.extend([f, f + "/%"])
+                else:
+                    where_k.append("folder = ?")
+                    params_k.append(f)
+            if tag.strip():
+                where_k.append("LOWER(keywords) LIKE ?")
+                params_k.append(f"%{tag.strip().lower()}%")
+
+            rows = conn.execute(
+                f"""SELECT rel_path, folder, filename, width, height, artist, title, description, medium, era, keywords, thumb_name
+                    FROM images WHERE {' AND '.join(where_k)}""",
+                params_k,
+            ).fetchall()
+            conn.close()
+            scored = []
+            for r in rows:
+                tset = _tok_set(r)
+                if not tset:
+                    continue
+                inter = len(src_toks & tset)
+                if inter == 0:
+                    continue
+                sim = inter / len(src_toks | tset)
+                if sim < min_sim:
+                    continue
+                item = dict(r)
+                item["sim"] = round(sim, 3)
+                scored.append((sim, item))
+            scored.sort(key=lambda x: -x[0])
+            filtered = [it for _, it in scored[:500]]
+            if seed > 0:
+                import random
+                random.Random(seed).shuffle(filtered)
+            return JSONResponse({"total": len(filtered), "items": filtered[offset : offset + limit]})
+
         emb = get_embeddings()
         idx = emb["path_to_idx"].get(similar_to)
         if idx is None:
@@ -200,19 +272,16 @@ async def api_images(request: Request):
             return JSONResponse({"total": 0, "items": [], "error": "Image not in CLIP index yet."})
         sims = emb["vecs"] @ emb["vecs"][idx]
         sims[idx] = -2.0
-        order = np.argsort(-sims)[:350]
+        order = np.argsort(-sims)[:500]
+        if min_sim > 0.0:
+            order = order[sims[order] >= min_sim]
+        if len(order) == 0:
+            conn.close()
+            return JSONResponse({"total": 0, "items": []})
         ranked_paths = [emb["paths"][int(i)] for i in order]
         sim_map = {emb["paths"][int(i)]: round(float(sims[int(i)]), 3) for i in order}
 
-        # Optional FTS filter
-        fts_allowed = None
-        if q.strip() and mode != "visual":
-            tokens = [t.replace('"', "") for t in q.strip().split() if t.strip()]
-            if tokens:
-                fts_q = " AND ".join(f'"{t}"*' for t in tokens)
-                fts_rows = conn.execute("SELECT rel_path FROM images WHERE rowid IN (SELECT rowid FROM images_fts WHERE images_fts MATCH ?)", (fts_q,)).fetchall()
-                fts_allowed = {r["rel_path"] for r in fts_rows}
-        elif q.strip() and mode == "visual":
+        if q.strip():
             import torch
             clip = get_clip()
             tokens = clip["tokenizer"]([q.strip()]).to(clip["device"])
@@ -220,7 +289,6 @@ async def api_images(request: Request):
                 tfeat = clip["model"].encode_text(tokens)
                 tfeat = tfeat / tfeat.norm(dim=-1, keepdim=True)
                 tvec = tfeat.cpu().numpy()[0].astype(np.float32)
-            # Re-rank neighborhood by blended image+text similarity
             text_sims = emb["vecs"][order] @ tvec
             blended = 0.55 * sims[order] + 0.45 * text_sims
             reord = np.argsort(-blended)
@@ -236,8 +304,6 @@ async def api_images(request: Request):
         by_path = {r["rel_path"]: dict(r) for r in rows}
         filtered = []
         for rp in ranked_paths:
-            if fts_allowed is not None and rp not in fts_allowed:
-                continue
             item = by_path.get(rp)
             if not item:
                 continue
@@ -905,6 +971,7 @@ def _explore_build_pool(scope: dict) -> tuple[np.ndarray, list[str]]:
     include_subs = bool(scope.get("subfolders"))
     tag = (scope.get("tag") or "").strip()
     similar_to = (scope.get("similar_to") or "").strip()
+    min_sim = float(scope.get("min_sim") or 0.0)
 
     if similar_to:
         s_idx = p2i.get(similar_to)
@@ -912,7 +979,9 @@ def _explore_build_pool(scope: dict) -> tuple[np.ndarray, list[str]]:
             return np.array([], dtype=np.int32), []
         sims = emb["vecs"] @ emb["vecs"][s_idx]
         sims[s_idx] = -2.0
-        top_idx = np.argsort(-sims)[:350]
+        top_idx = np.argsort(-sims)[:500]
+        if min_sim > 0.0:
+            top_idx = top_idx[sims[top_idx] >= min_sim]
         cand_paths = [emb["paths"][int(i)] for i in top_idx]
         meta_map = _explore_fetch_meta(cand_paths)
         fts_allowed = None
@@ -1190,6 +1259,7 @@ async def api_explore_start(request: Request):
         "subfolders": bool(body.get("subfolders", False)),
         "tag": body.get("tag", ""),
         "similar_to": body.get("similar_to", ""),
+        "min_sim": float(body.get("min_sim", 0.0) or 0.0),
     }
     idxs, paths = _explore_build_pool(scope)
     if len(paths) < 2:
@@ -1419,6 +1489,14 @@ HTML = """<!doctype html>
   <button class="btn sec" id="brainstormBtn" title="Shuffle images randomly (click again to reshuffle; Reset to restore order)">Brainstorm</button>
   <button class="btn sec" id="clearBtn">Reset</button>
   <button class="btn sec" id="helpBtn" onclick="toggleHelp()" title="Keyboard shortcuts (?)">?</button>
+  <span id="simBar" style="display:none;align-items:center;gap:6px;font-size:12px;">
+    <span class="chip active" id="simChip" style="cursor:pointer;" onclick="clearSimilar()" title="Clear More Like This filter"></span>
+    <label style="display:flex;align-items:center;gap:4px;color:var(--muted);white-space:nowrap;">
+      Min sim:
+      <input id="simSlider" type="range" min="0" max="0.90" step="0.02" value="0.20" style="width:90px;accent-color:var(--accent);" />
+      <span id="simVal" style="min-width:30px;color:var(--text);font-family:ui-monospace,monospace;">0.20</span>
+    </label>
+  </span>
   <span class="stat" id="stat">Loading...</span>
 </header>
 <div class="tags-wrap" id="tagsWrap">
@@ -1586,7 +1664,7 @@ HTML = """<!doctype html>
   </div>
 </div>
 <script>
-let state = { q:"", mode:"fts", folder:"", subfolders:false, tag:"", similarTo:"", similarLabel:"", seed:0, offset:0, limit:100, total:0, loading:false, reqId:0, items:[], currentIdx:-1, currentItem:null, allTags:[], tagSort:"count", tagFilter:"", folderTree:{} };
+let state = { q:"", mode:"fts", folder:"", subfolders:false, tag:"", similarTo:"", similarLabel:"", minSim:0.20, seed:0, offset:0, limit:100, total:0, loading:false, reqId:0, items:[], currentIdx:-1, currentItem:null, allTags:[], tagSort:"count", tagFilter:"", folderTree:{} };
 const grid = document.getElementById("grid");
 const stat = document.getElementById("stat");
 const moreBtn = document.getElementById("moreBtn");
@@ -1642,16 +1720,12 @@ async function loadImages(reset=false) {
   if (reset) { state.offset = 0; state.total = 0; state.items = []; grid.innerHTML = ""; }
   moreBtn.textContent = "Loading...";
   try {
-    const params = new URLSearchParams({ q:state.q, mode:state.mode, folder:state.folder, subfolders:state.subfolders ? "1" : "0", tag:state.tag, similar_to:state.similarTo, seed:state.seed ? String(state.seed) : "0", limit:state.limit, offset:state.offset });
+    const params = new URLSearchParams({ q:state.q, mode:state.mode, folder:state.folder, subfolders:state.subfolders ? "1" : "0", tag:state.tag, similar_to:state.similarTo, min_sim:state.similarTo ? String(state.minSim) : "0", seed:state.seed ? String(state.seed) : "0", limit:state.limit, offset:state.offset });
     const data = await (await fetch("/api/images?" + params)).json();
     if (reqId !== state.reqId) return;
     state.total = data.total;
-    const countTxt = `${Math.min(state.offset + data.items.length, data.total)} / ${data.total} shown`;
-    if (state.similarTo) {
-      stat.innerHTML = `<span class="chip active" style="cursor:pointer;margin-right:6px;" onclick="clearSimilar()" title="Clear More Like This filter">More like: ${state.similarLabel || state.similarTo.split('/').pop()} ×</span>${countTxt}`;
-    } else {
-      stat.textContent = countTxt;
-    }
+    stat.textContent = `${Math.min(state.offset + data.items.length, data.total)} / ${data.total} shown`;
+    updateSimBar();
     for (const item of data.items) {
       const idx = state.items.length;
       state.items.push(item);
@@ -1716,15 +1790,31 @@ function openModal(item, idx = -1) {
   document.getElementById("mBucket").value = "";
   document.getElementById("modal").classList.add("open");
 }
+function updateSimBar() {
+  const bar = document.getElementById("simBar");
+  if (!state.similarTo) { bar.style.display = "none"; return; }
+  bar.style.display = "inline-flex";
+  const lbl = state.similarLabel || state.similarTo.split("/").pop();
+  const modeLbl = state.mode === "visual" ? "CLIP" : "Tags";
+  document.getElementById("simChip").textContent = `More like (${modeLbl}): ${lbl} ×`;
+  document.getElementById("simVal").textContent = state.minSim.toFixed(2);
+}
 function clearSimilar() {
   state.similarTo = "";
   state.similarLabel = "";
+  updateSimBar();
   onFilterChange();
 }
 async function moreLikeThis() {
   if (!state.currentItem) return;
   state.similarTo = state.currentItem.rel_path;
   state.similarLabel = state.currentItem.title || state.currentItem.filename;
+  // Default to Visual (CLIP) if user hasn't explicitly chosen; user can flip to Keyword/Tag anytime
+  state.mode = "visual";
+  document.getElementById("mode").value = "visual";
+  state.minSim = 0.28;
+  document.getElementById("simSlider").value = "0.28";
+  updateSimBar();
   closeModal();
   switchTab("gallery");
   window.scrollTo({ top: 0, behavior: "smooth" });
@@ -1835,7 +1925,22 @@ document.getElementById("q").addEventListener("input", e => {
 });
 document.getElementById("mode").addEventListener("change", e => {
   state.mode = e.target.value;
-  if (state.q.trim()) onFilterChange();
+  if (state.similarTo) {
+    // Adjust sensible default threshold when flipping between CLIP (~0.28) and Tag Jaccard (~0.10)
+    state.minSim = state.mode === "visual" ? 0.28 : 0.10;
+    document.getElementById("simSlider").value = String(state.minSim);
+    updateSimBar();
+    onFilterChange();
+  } else if (state.q.trim()) {
+    onFilterChange();
+  }
+});
+let simTimer;
+document.getElementById("simSlider").addEventListener("input", e => {
+  state.minSim = parseFloat(e.target.value);
+  document.getElementById("simVal").textContent = state.minSim.toFixed(2);
+  clearTimeout(simTimer);
+  simTimer = setTimeout(() => onFilterChange(), 120);
 });
 document.getElementById("folder").addEventListener("change", e => { state.folder = e.target.value; onFilterChange(); });
 document.getElementById("subfolders").addEventListener("change", e => { state.subfolders = e.target.checked; onFilterChange(); });
@@ -1852,6 +1957,7 @@ brainstormBtn.onclick = () => {
 };
 document.getElementById("clearBtn").onclick = () => {
   state.q = ""; state.folder = ""; state.subfolders = false; state.tag = ""; state.tagFilter = ""; state.similarTo = ""; state.similarLabel = ""; state.seed = 0;
+  updateSimBar();
   brainstormBtn.className = "btn sec"; brainstormBtn.textContent = "Brainstorm";
   document.getElementById("q").value = ""; document.getElementById("folder").value = ""; document.getElementById("subfolders").checked = false; document.getElementById("tagFilter").value = "";
   renderTags(); onFilterChange();
@@ -1900,7 +2006,7 @@ function switchTab(tab) {
   document.getElementById("tabMisfiled").className = tab === "misfiled" ? "btn" : "btn sec";
   document.getElementById("tabDups").className = tab === "dups" ? "btn" : "btn sec";
   if (tab === "explore") {
-    const curKey = JSON.stringify({ q:state.q, mode:state.mode, folder:state.folder, subfolders:state.subfolders, tag:state.tag, similar_to:state.similarTo });
+    const curKey = JSON.stringify({ q:state.q, mode:state.mode, folder:state.folder, subfolders:state.subfolders, tag:state.tag, similar_to:state.similarTo, min_sim:state.minSim });
     if (!exploreState.sessionId || exploreState.scopeKey !== curKey) exploreStart();
   }
   if (tab === "inbox" && document.getElementById("inboxList").children.length === 0) loadInbox(true);
@@ -1965,7 +2071,7 @@ function renderExplore(data) {
 async function exploreStart() {
   if (exploreState.busy) return;
   exploreState.busy = true;
-  const scope = { q:state.q, mode:state.mode, folder:state.folder, subfolders:state.subfolders, tag:state.tag, similar_to:state.similarTo };
+  const scope = { q:state.q, mode:state.mode, folder:state.folder, subfolders:state.subfolders, tag:state.tag, similar_to:state.similarTo, min_sim:state.similarTo ? state.minSim : 0 };
   exploreState.scopeKey = JSON.stringify(scope);
   document.getElementById("exploreAnalysis").style.display = "none";
   try {
