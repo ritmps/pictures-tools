@@ -20,16 +20,17 @@ import pillow_heif
 from rich.console import Console
 from rich.table import Table
 import torch
+from config import cfg
 
 pillow_heif.register_heif_opener()
 
-CACHE_DIR = Path.home() / ".cache" / "pictures-index"
-EMB_PATH = CACHE_DIR / "embeddings.npz"
-CENTROID_PATH = CACHE_DIR / "folder_centroids.npz"
+CACHE_DIR = cfg.cache_dir
+EMB_PATH = cfg.emb_path
+CENTROID_PATH = cfg.centroid_path
 IMAGE_EXTS = {".jpg", ".png", ".gif", ".webp", ".tif", ".heic", ".avif", ".bmp"}
 
-MODEL_NAME = "ViT-B-32"
-PRETRAINED = "laion2b_s34b_b79k"
+MODEL_NAME = cfg.clip_model
+PRETRAINED = cfg.clip_pretrained
 
 def main():
     parser = argparse.ArgumentParser()

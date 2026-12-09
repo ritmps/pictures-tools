@@ -22,29 +22,24 @@ from pathlib import Path
 
 from PIL import Image, ImageOps
 import pillow_heif
+from config import cfg
 
 pillow_heif.register_heif_opener()
 
-ROOT = Path(".").resolve()
+ROOT = cfg.root
 ARGS = [a for a in sys.argv[1:] if not a.startswith("--")]
 FORCE_THUMBS = "--force-thumbs" in sys.argv[1:]
-TARGET_ARG = ARGS[0] if ARGS else "Artists"
+TARGET_ARG = ARGS[0] if ARGS else "."
 TARGET = (ROOT / TARGET_ARG).resolve()
 
-CACHE_DIR = Path.home() / ".cache" / "pictures-index"
-THUMBS_DIR = CACHE_DIR / "thumbs"
-DB_PATH = CACHE_DIR / "index.sqlite"
+CACHE_DIR = cfg.cache_dir
+THUMBS_DIR = cfg.thumbs_dir
+DB_PATH = cfg.db_path
 THUMBS_DIR.mkdir(parents=True, exist_ok=True)
 
 IMAGE_EXTS = {".jpg", ".png", ".gif", ".webp", ".tif", ".heic", ".avif", ".bmp"}
 
-EXCLUDE_PREFIXES = (
-    "Science & Technology/Neuroscience/Imaging/MRI Food",
-    "Science & Technology/Neuroscience/HM Histology",
-    "Science & Technology/Calibration & Test",
-    "Science & Technology/Vision/Faces/Average Student Fall 09",
-    "Science & Technology/Vision/Faces/Average Faces First",
-)
+EXCLUDE_PREFIXES = cfg.exclude_prefixes
 
 def init_db(conn: sqlite3.Connection):
     conn.executescript("""
@@ -98,7 +93,7 @@ def init_db(conn: sqlite3.Connection):
 
 def load_jsonl_overlay() -> dict:
     overlay = {}
-    log_dir = ROOT / "_Tools" / "logs"
+    log_dir = cfg.log_dir
     if not log_dir.exists():
         return overlay
     for jf in sorted(log_dir.glob("semantic_*.jsonl")):

@@ -22,14 +22,15 @@ from pathlib import Path
 import imagehash
 import numpy as np
 from PIL import Image
+from config import cfg
 
-ROOT = Path(".").resolve()
-CACHE_DIR = Path.home() / ".cache" / "pictures-index"
-THUMBS_DIR = CACHE_DIR / "thumbs"
-DB_PATH = CACHE_DIR / "index.sqlite"
-EMB_PATH = CACHE_DIR / "embeddings.npz"
-PHASH_CACHE = CACHE_DIR / "phashes.npz"
-OUT_JSON = CACHE_DIR / "duplicates.json"
+ROOT = cfg.root
+CACHE_DIR = cfg.cache_dir
+THUMBS_DIR = cfg.thumbs_dir
+DB_PATH = cfg.db_path
+EMB_PATH = cfg.emb_path
+PHASH_CACHE = cfg.phash_path
+OUT_JSON = cfg.dup_path
 
 # 256-entry byte popcount lookup table for fast Hamming distance
 POPCOUNT = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint8)

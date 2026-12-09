@@ -28,25 +28,21 @@ from pathlib import Path
 
 from PIL import Image, ImageOps, ImageStat
 import pillow_heif
+from config import cfg
 
 pillow_heif.register_heif_opener()
 
-ROOT = Path(".").resolve()
+ROOT = cfg.root
 TOOLS_DIR = Path(__file__).resolve().parent
-LOG_DIR = ROOT / "_Tools" / "logs"
+LOG_DIR = cfg.log_dir
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 LOG_PATH = LOG_DIR / "ingest_pipeline.jsonl"
-DUP_DIR = ROOT / "_Inbox" / "_Duplicates"
-BROKEN_DIR = ROOT / "_Inbox" / "_Broken"
-HYDRATE_BIN = Path.home() / ".venvs" / "pictures-tools" / "bin" / "gdrive-hydrate"
+DUP_DIR = cfg.inbox_dir / "_Duplicates"
+BROKEN_DIR = cfg.inbox_dir / "_Broken"
+HYDRATE_BIN = cfg.hydrate_bin
 
-SKIP_TOP = {"_Tools", "pinterest-scraper"}
-SKIP_PREFIXES = (
-    "Science & Technology/Calibration & Test/IT8 Targets",
-    "Archives/Datasets/DICOMs",
-    "Personal/My Stuff/VFolio",
-    "Assets & Libraries/Clip Art/Pronto",
-)
+SKIP_TOP = cfg.skip_top
+SKIP_PREFIXES = cfg.exclude_prefixes
 BUNDLE_EXTS = {
     ".app", ".rtfd", ".key", ".pages", ".numbers", ".procreate", ".pxd", ".pxm",
     ".sketch", ".photoslibrary", ".bundle", ".framework", ".xcodeproj", ".graffle",

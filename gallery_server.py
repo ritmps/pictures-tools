@@ -30,24 +30,25 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from starlette.routing import Route
 import uvicorn
+from config import cfg
 
 pillow_heif.register_heif_opener()
 
-ROOT = Path(".").resolve()
-INBOX_DIR = ROOT / "_Inbox"
-LOG_DIR = ROOT / "_Tools" / "logs"
+ROOT = cfg.root
+INBOX_DIR = cfg.inbox_dir
+LOG_DIR = cfg.log_dir
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 INBOX_LOG = LOG_DIR / "inbox_filed.jsonl"
 VLM_QUEUE = LOG_DIR / "vlm_queue.txt"
 
 CANONICAL_EXT = {".jpeg": ".jpg", ".tiff": ".tif", ".epsf": ".eps"}
 
-CACHE_DIR = Path.home() / ".cache" / "pictures-index"
-THUMBS_DIR = CACHE_DIR / "thumbs"
-DB_PATH = CACHE_DIR / "index.sqlite"
-EMB_PATH = CACHE_DIR / "embeddings.npz"
-CENTROID_PATH = CACHE_DIR / "folder_centroids.npz"
-DUP_PATH = CACHE_DIR / "duplicates.json"
+CACHE_DIR = cfg.cache_dir
+THUMBS_DIR = cfg.thumbs_dir
+DB_PATH = cfg.db_path
+EMB_PATH = cfg.emb_path
+CENTROID_PATH = cfg.centroid_path
+DUP_PATH = cfg.dup_path
 DUP_LOG = LOG_DIR / "dedup_resolved.jsonl"
 TRAJ_DIR = LOG_DIR / "trajectories"
 IMAGE_EXTS = {".jpg", ".png", ".gif", ".webp", ".tif", ".heic", ".avif", ".bmp"}
@@ -91,9 +92,9 @@ def get_clip():
         import open_clip
         import torch
         device = "mps" if torch.backends.mps.is_available() else "cpu"
-        model, _, preprocess = open_clip.create_model_and_transforms("ViT-B-32", pretrained="laion2b_s34b_b79k", device=device)
+        model, _, preprocess = open_clip.create_model_and_transforms(cfg.clip_model, pretrained=cfg.clip_pretrained, device=device)
         model.eval()
-        tokenizer = open_clip.get_tokenizer("ViT-B-32")
+        tokenizer = open_clip.get_tokenizer(cfg.clip_model)
         _CLIP_STATE.update({"loaded": True, "model": model, "preprocess": preprocess, "tokenizer": tokenizer, "device": device})
     d = np.load(EMB_PATH, allow_pickle=True)
     cd = np.load(CENTROID_PATH, allow_pickle=True) if CENTROID_PATH.exists() else None
@@ -115,7 +116,7 @@ def get_folder_tree() -> dict[str, list[str]]:
     now = time.time()
     if now - _DIR_CACHE["ts"] < 30.0 and _DIR_CACHE["tree"]:
         return _DIR_CACHE["tree"]
-    skip_top = {"_Tools", "_Inbox", "pinterest-scraper"}
+    skip_top = cfg.skip_top
     bundle_exts = {".graffle", ".app", ".rtfd", ".key", ".pages", ".numbers", ".procreate", ".sketch", ".bundle"}
     tree: dict[str, list[str]] = {}
     for top in sorted(ROOT.iterdir()):
@@ -295,7 +296,7 @@ async def serve_raw(request: Request):
     try:
         st = p.lstat()
         if st.st_size > 0 and st.st_blocks == 0:
-            hydrate = Path.home() / ".venvs" / "pictures-tools" / "bin" / "gdrive-hydrate"
+            hydrate = cfg.hydrate_bin
             if hydrate.exists():
                 subprocess.run([str(hydrate), "--timeout", "15", str(p)], capture_output=True)
         # Re-check readability after hydration attempt
@@ -2331,7 +2332,7 @@ app = Starlette(routes=[
 if __name__ == "__main__":
     import socket
     socks = []
-    for fam, addr in ((socket.AF_INET, ("0.0.0.0", 8765)), (socket.AF_INET6, ("::", 8765))):
+    for fam, addr in ((socket.AF_INET, ("0.0.0.0", cfg.port)), (socket.AF_INET6, ("::", cfg.port))):
         try:
             s = socket.socket(fam, socket.SOCK_STREAM)
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -2342,7 +2343,7 @@ if __name__ == "__main__":
             socks.append(s)
         except OSError:
             pass
-    print(f"Serving Pictures gallery on IPv4+IPv6 port 8765 (index: {DB_PATH})")
+    print(f"Serving Pictures gallery on IPv4+IPv6 port {cfg.port} (root: {ROOT}, index: {DB_PATH})")
     config = uvicorn.Config(app, log_level="warning")
     server = uvicorn.Server(config)
     import asyncio

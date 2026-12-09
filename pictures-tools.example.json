@@ -1,0 +1,15 @@
+{
+  "library_root": "~/Pictures",
+  "cache_dir": "~/.cache/pictures-index",
+  "inbox_dir": "_Inbox",
+  "log_dir": "_Tools/logs",
+  "port": 8765,
+  "skip_top": ["_Tools", "_Inbox"],
+  "exclude_prefixes": [
+    "Datasets/Calibration",
+    "Archive/Raw Scans"
+  ],
+  "clip_model": "ViT-B-32",
+  "clip_pretrained": "laion2b_s34b_b79k",
+  "vlm_model": "mlx-community/Qwen2.5-VL-7B-Instruct-4bit"
+}

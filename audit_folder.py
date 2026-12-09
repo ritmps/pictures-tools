@@ -24,13 +24,14 @@ def has_wherefrom_xattr(path: Path) -> bool:
 import imagehash
 from PIL import Image
 import pillow_heif
+from config import cfg
 
 pillow_heif.register_heif_opener()
 
-ROOT = Path(".").resolve()
-TARGET_ARG = sys.argv[1] if len(sys.argv) > 1 else "Artists"
+ROOT = cfg.root
+TARGET_ARG = sys.argv[1] if len(sys.argv) > 1 else "."
 TARGET = (ROOT / TARGET_ARG).resolve()
-LOG_DIR = ROOT / "_Tools" / "logs"
+LOG_DIR = cfg.log_dir
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 REPORT_JSON = LOG_DIR / f"audit_{TARGET_ARG.replace('/', '_')}.json"
 

@@ -19,15 +19,16 @@ import numpy as np
 import open_clip
 from PIL import Image
 import torch
+from config import cfg
 
-CACHE_DIR = Path.home() / ".cache" / "pictures-index"
-THUMBS_DIR = CACHE_DIR / "thumbs"
-DB_PATH = CACHE_DIR / "index.sqlite"
-EMB_PATH = CACHE_DIR / "embeddings.npz"
-CENTROID_PATH = CACHE_DIR / "folder_centroids.npz"
+CACHE_DIR = cfg.cache_dir
+THUMBS_DIR = cfg.thumbs_dir
+DB_PATH = cfg.db_path
+EMB_PATH = cfg.emb_path
+CENTROID_PATH = cfg.centroid_path
 
-MODEL_NAME = "ViT-B-32"
-PRETRAINED = "laion2b_s34b_b79k"
+MODEL_NAME = cfg.clip_model
+PRETRAINED = cfg.clip_pretrained
 
 def main():
     device = "mps" if torch.backends.mps.is_available() else ("cuda" if torch.cuda.is_available() else "cpu")
