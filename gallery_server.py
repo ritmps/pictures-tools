@@ -1316,6 +1316,7 @@ HTML = """<!doctype html>
   </label>
   <button class="btn sec" id="brainstormBtn" title="Shuffle images randomly (click again to reshuffle; Reset to restore order)">Brainstorm</button>
   <button class="btn sec" id="clearBtn">Reset</button>
+  <button class="btn sec" id="helpBtn" onclick="toggleHelp()" title="Keyboard shortcuts (?)">?</button>
   <span class="stat" id="stat">Loading...</span>
 </header>
 <div class="tags-wrap" id="tagsWrap">
@@ -1447,8 +1448,43 @@ HTML = """<!doctype html>
     </div>
   </div>
 </div>
+<div class="modal" id="helpModal" onclick="toggleHelp(false)">
+  <div class="modal-inner" onclick="event.stopPropagation()" style="max-width:680px;display:block;padding:20px 22px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
+      <h2 style="margin:0;font-size:16px;">Keyboard Shortcuts</h2>
+      <button class="btn sec" style="padding:4px 10px;font-size:12px;" onclick="toggleHelp(false)">Close <span class="kbd">Esc</span></button>
+    </div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:18px;">
+      <div>
+        <div class="sub" style="font-weight:600;margin-bottom:6px;color:var(--text);">Global &amp; Tabs</div>
+        <div class="metric-row"><span>Toggle this help</span><span class="kbd">?</span></div>
+        <div class="metric-row"><span>Focus search box</span><span class="kbd">/</span></div>
+        <div class="metric-row"><span>Close overlay / blur input</span><span class="kbd">Esc</span></div>
+        <div class="metric-row"><span>Switch tabs (Gallery → Dups)</span><span><span class="kbd">1</span>–<span class="kbd">5</span></span></div>
+        <div class="sub" style="font-weight:600;margin:14px 0 6px;color:var(--text);">Gallery Mode</div>
+        <div class="metric-row"><span>Brainstorm (shuffle / reshuffle)</span><span class="kbd">b</span></div>
+        <div class="metric-row"><span>Toggle Keyword / Visual (CLIP)</span><span class="kbd">v</span></div>
+        <div class="metric-row"><span>Expand / collapse tag bar</span><span class="kbd">t</span></div>
+        <div class="metric-row"><span>Reset filters &amp; shuffle</span><span class="kbd">r</span></div>
+        <div class="metric-row"><span>Page down / up</span><span><span class="kbd">Space</span> / <span class="kbd">⇧Space</span></span></div>
+      </div>
+      <div>
+        <div class="sub" style="font-weight:600;margin-bottom:6px;color:var(--text);">Detail Lightbox Modal</div>
+        <div class="metric-row"><span>Previous / Next image</span><span><span class="kbd">←</span> <span class="kbd">→</span></span></div>
+        <div class="metric-row"><span>Reveal in Finder</span><span class="kbd">f</span></div>
+        <div class="metric-row"><span>More Like This (CLIP)</span><span class="kbd">m</span></div>
+        <div class="sub" style="font-weight:600;margin:14px 0 6px;color:var(--text);">Explore (2AFC) Mode</div>
+        <div class="metric-row"><span>Pick Left / Right</span><span><span class="kbd">a</span> / <span class="kbd">d</span></span></div>
+        <div class="metric-row"><span>Neither (escape bind)</span><span class="kbd">s</span></div>
+        <div class="metric-row"><span>Undo / back up one step</span><span class="kbd">z</span></div>
+        <div class="metric-row"><span>Show matches in Gallery</span><span class="kbd">g</span></div>
+        <div class="metric-row"><span>Restart trajectory</span><span class="kbd">r</span></div>
+      </div>
+    </div>
+  </div>
+</div>
 <script>
-let state = { q:"", mode:"fts", folder:"", subfolders:false, tag:"", seed:0, offset:0, limit:100, total:0, loading:false, reqId:0, currentItem:null, allTags:[], tagSort:"count", tagFilter:"", folderTree:{} };
+let state = { q:"", mode:"fts", folder:"", subfolders:false, tag:"", seed:0, offset:0, limit:100, total:0, loading:false, reqId:0, items:[], currentIdx:-1, currentItem:null, allTags:[], tagSort:"count", tagFilter:"", folderTree:{} };
 const grid = document.getElementById("grid");
 const stat = document.getElementById("stat");
 const moreBtn = document.getElementById("moreBtn");
@@ -1501,7 +1537,7 @@ async function loadImages(reset=false) {
   if (!reset && (state.loading || (state.total > 0 && state.offset >= state.total))) return;
   const reqId = ++state.reqId;
   state.loading = true;
-  if (reset) { state.offset = 0; state.total = 0; grid.innerHTML = ""; }
+  if (reset) { state.offset = 0; state.total = 0; state.items = []; grid.innerHTML = ""; }
   moreBtn.textContent = "Loading...";
   try {
     const params = new URLSearchParams({ q:state.q, mode:state.mode, folder:state.folder, subfolders:state.subfolders ? "1" : "0", tag:state.tag, seed:state.seed ? String(state.seed) : "0", limit:state.limit, offset:state.offset });
@@ -1510,6 +1546,8 @@ async function loadImages(reset=false) {
     state.total = data.total;
     stat.textContent = `${Math.min(state.offset + data.items.length, data.total)} / ${data.total} shown`;
     for (const item of data.items) {
+      const idx = state.items.length;
+      state.items.push(item);
       const c = document.createElement("div");
       c.className = "card";
       c.innerHTML = `<img loading="lazy" src="/thumbs/${item.thumb_name}" alt="" />
@@ -1517,7 +1555,7 @@ async function loadImages(reset=false) {
           <div class="title">${item.title || item.filename}</div>
           <div class="sub">${item.artist || item.folder}</div>
         </div>`;
-      c.onclick = () => openModal(item);
+      c.onclick = () => openModal(item, idx);
       grid.appendChild(c);
     }
     state.offset += data.items.length;
@@ -1536,8 +1574,9 @@ function encodeRelPath(rel) {
   return (rel || "").split("/").map(encodeURIComponent).join("/");
 }
 let _modalSeq = 0;
-function openModal(item) {
+function openModal(item, idx = -1) {
   state.currentItem = item;
+  state.currentIdx = idx >= 0 ? idx : state.items.findIndex(x => x.rel_path === item.rel_path);
   const seq = ++_modalSeq;
   const imgEl = document.getElementById("mImg");
   const pathEl = document.getElementById("mPath");
@@ -1582,9 +1621,12 @@ async function moreLikeThis() {
     return;
   }
   const data = await r.json();
+  state.items = [];
   grid.innerHTML = "";
   stat.innerHTML = `More like <b>${srcLabel}</b> (${data.total} matches) — click Reset to clear`;
   for (const item of data.items) {
+    const idx = state.items.length;
+    state.items.push(item);
     const c = document.createElement("div");
     c.className = "card";
     c.innerHTML = `<img loading="lazy" src="/thumbs/${item.thumb_name}" alt="" />
@@ -1592,7 +1634,7 @@ async function moreLikeThis() {
         <div class="title">${item.title || item.filename}</div>
         <div class="sub">${item.folder} · sim ${item.sim}</div>
       </div>`;
-    c.onclick = () => openModal(item);
+    c.onclick = () => openModal(item, idx);
     grid.appendChild(c);
   }
   state.reqId++;
@@ -1621,8 +1663,65 @@ async function refileFromModal() {
   }
 }
 function closeModal() { document.getElementById("modal").classList.remove("open"); }
+function toggleHelp(force) {
+  const hm = document.getElementById("helpModal");
+  if (typeof force === "boolean") hm.classList.toggle("open", force);
+  else hm.classList.toggle("open");
+}
+function stepModal(delta) {
+  if (!state.items.length || state.currentIdx < 0) return;
+  const next = state.currentIdx + delta;
+  if (next >= 0 && next < state.items.length) {
+    openModal(state.items[next], next);
+  }
+}
 document.getElementById("modal").onclick = closeModal;
-document.addEventListener("keydown", e => { if (e.key === "Escape") closeModal(); });
+document.addEventListener("keydown", e => {
+  const helpOpen = document.getElementById("helpModal").classList.contains("open");
+  const modalOpen = document.getElementById("modal").classList.contains("open");
+  const tag = (e.target && e.target.tagName) || "";
+  const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+
+  if (e.key === "Escape") {
+    if (helpOpen) { toggleHelp(false); return; }
+    if (modalOpen) { closeModal(); return; }
+    if (typing) { e.target.blur(); return; }
+    return;
+  }
+  if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
+
+  if (e.key === "?") { e.preventDefault(); toggleHelp(); return; }
+  if (helpOpen) return;
+
+  if (modalOpen) {
+    const k = e.key.toLowerCase();
+    if (e.key === "ArrowLeft" || k === "h") { e.preventDefault(); stepModal(-1); }
+    else if (e.key === "ArrowRight" || k === "l") { e.preventDefault(); stepModal(1); }
+    else if (k === "f" && state.currentItem) { e.preventDefault(); revealInFinder(state.currentItem.rel_path); }
+    else if (k === "m" && state.currentItem) { e.preventDefault(); moreLikeThis(); }
+    return;
+  }
+
+  if (e.key === "/") { e.preventDefault(); const qEl = document.getElementById("q"); qEl.focus(); qEl.select(); return; }
+  if (e.key === "1") { switchTab("gallery"); return; }
+  if (e.key === "2") { switchTab("explore"); return; }
+  if (e.key === "3") { switchTab("inbox"); return; }
+  if (e.key === "4") { switchTab("misfiled"); return; }
+  if (e.key === "5") { switchTab("dups"); return; }
+
+  if (activeTab === "gallery") {
+    const k = e.key.toLowerCase();
+    if (k === "b") { e.preventDefault(); brainstormBtn.click(); }
+    else if (k === "v") {
+      e.preventDefault();
+      const sel = document.getElementById("mode");
+      sel.value = sel.value === "fts" ? "visual" : "fts";
+      sel.dispatchEvent(new Event("change"));
+    }
+    else if (k === "t") { e.preventDefault(); toggleTagExpand(); }
+    else if (k === "r") { e.preventDefault(); document.getElementById("clearBtn").click(); }
+  }
+});
 async function revealInFinder(relPath) {
   const r = await fetch("/api/reveal?rel_path=" + encodeURIComponent(relPath), {method:"POST"});
   if (!r.ok) {
