@@ -232,12 +232,15 @@ def main():
               str(artist), str(title), str(desc), str(medium), str(era), kw_str, thumb_name))
         indexed += 1
 
-    # Prune deleted/renamed paths under TARGET_ARG
-    prefix = TARGET_ARG.rstrip("/") + "/"
-    existing_in_db = [r[0] for r in conn.execute("SELECT rel_path FROM images WHERE rel_path LIKE ?", (prefix + "%",))]
+    # Prune deleted/renamed paths under TARGET_ARG (cloud-safe: keep placeholders that still exist on disk)
+    prefix = "" if TARGET_ARG in (".", "") else TARGET_ARG.rstrip("/") + "/"
+    if prefix:
+        existing_in_db = [r[0] for r in conn.execute("SELECT rel_path FROM images WHERE rel_path LIKE ?", (prefix + "%",))]
+    else:
+        existing_in_db = [r[0] for r in conn.execute("SELECT rel_path FROM images")]
     pruned = 0
     for old_rel in existing_in_db:
-        if old_rel not in seen_rels:
+        if old_rel not in seen_rels and not os.path.lexists(ROOT / old_rel):
             conn.execute("DELETE FROM images WHERE rel_path = ?", (old_rel,))
             pruned += 1
 
