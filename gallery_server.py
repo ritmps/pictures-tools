@@ -1499,7 +1499,49 @@ def _run_validate_db() -> int:
     _tool_log(f"Validation complete: pruned {len(pruned)} stale row(s); {total:,} images remain in index.")
     return 0
 
-def _run_tool_thread(cmds: list[tuple[str, list[str] | None]]):
+def _run_hydrate_folder(folder: str) -> int:
+    if folder in ("", "."):
+        _tool_log("[ERROR] Select a specific folder first — refusing to hydrate the entire library at once.")
+        return 1
+    if not cfg.hydrate_bin.exists():
+        _tool_log(f"[ERROR] gdrive-hydrate not found at {cfg.hydrate_bin}")
+        return 1
+    target = (ROOT / folder).resolve()
+    if not target.is_dir():
+        _tool_log(f"[ERROR] Folder not found: {folder}")
+        return 1
+    to_hydrate = []
+    for dp, dns, fns in os.walk(target):
+        rel_dir = str(Path(dp).relative_to(ROOT))
+        if any(rel_dir == ex or rel_dir.startswith(ex + "/") for ex in cfg.exclude_prefixes):
+            dns[:] = []
+            continue
+        dns[:] = [d for d in dns if not d.startswith(".")]
+        for fn in fns:
+            if fn.startswith("."):
+                continue
+            p = Path(dp) / fn
+            if p.suffix.lower() not in IMAGE_EXTS:
+                continue
+            try:
+                st = p.lstat()
+                if st.st_size > 0 and st.st_blocks == 0:
+                    to_hydrate.append(str(p))
+            except OSError:
+                pass
+    if not to_hydrate:
+        _tool_log(f"All images under {folder} are already locally hydrated.")
+        return 0
+    _tool_log(f"Hydrating {len(to_hydrate)} cloud-only image(s) under {folder}...")
+    batch_sz = 40
+    total_batches = (len(to_hydrate) + batch_sz - 1) // batch_sz
+    for i in range(0, len(to_hydrate), batch_sz):
+        batch = to_hydrate[i : i + batch_sz]
+        r = subprocess.run([str(cfg.hydrate_bin), "--timeout", "45"], input="\n".join(batch) + "\n", capture_output=True, text=True)
+        _tool_log(f"  Batch {i // batch_sz + 1}/{total_batches}: {r.stdout.strip()}")
+    return 0
+
+def _run_tool_thread(cmds: list[tuple[str, list[str] | callable | None]]):
     rc = 0
     env = os.environ.copy()
     env.setdefault("HF_HUB_OFFLINE", "1")
@@ -1508,6 +1550,11 @@ def _run_tool_thread(cmds: list[tuple[str, list[str] | None]]):
     try:
         for step_label, cmd in cmds:
             _tool_log(f"==> {step_label}")
+            if callable(cmd):
+                rc = cmd()
+                if rc != 0:
+                    break
+                continue
             if cmd is None:
                 rc = _run_validate_db()
                 if rc != 0:
@@ -1554,6 +1601,14 @@ async def api_tools_run(request: Request):
         if force_thumbs:
             cmd.append("--force-thumbs")
         cmds = [(label, cmd)]
+    elif action == "hydrate_index":
+        if folder in ("", "."):
+            raise HTTPException(400, "Select a specific folder in the dropdown before running Hydrate & Index.")
+        label = f"Hydrate & Index {folder}"
+        cmds = [
+            (f"1/2 Hydrate cloud-only files in {folder}", lambda f=folder: _run_hydrate_folder(f)),
+            (f"2/2 Index {folder}", [py, str(TOOLS_DIR / "build_index.py"), folder]),
+        ]
     elif action == "embed":
         label = "Update CLIP Embeddings"
         cmds = [(label, [py, str(TOOLS_DIR / "embed_index.py")])]
@@ -1703,6 +1758,7 @@ HTML = """<!doctype html>
     <div class="tools-menu" id="toolsMenu">
       <button class="tools-item" onclick="runTool('ingest_inbox')"><span>Ingest &amp; Clean _Inbox</span><span class="sub">hygiene</span></button>
       <button class="tools-item" onclick="runTool('index_folder')"><span id="toolIndexLbl">Index Current Folder</span><span class="sub">SQLite</span></button>
+      <button class="tools-item" onclick="runTool('hydrate_index')"><span id="toolHydrateLbl">Hydrate &amp; Index Folder</span><span class="sub">GDrive</span></button>
       <button class="tools-item" onclick="runTool('index_folder', true)"><span id="toolThumbsLbl">Force Rebuild Thumbs</span><span class="sub">EXIF/alpha</span></button>
       <button class="tools-item" onclick="runTool('embed')"><span>Update CLIP Embeddings</span><span class="sub">MPS</span></button>
       <button class="tools-item" onclick="runTool('dedup')"><span>Rescan Duplicates</span><span class="sub">pHash</span></button>
@@ -2101,6 +2157,7 @@ function toggleToolsMenu(e) {
   const m = document.getElementById("toolsMenu");
   const scopeLbl = state.folder ? `"${state.folder.split('/').pop()}"` : "All (.)";
   document.getElementById("toolIndexLbl").textContent = `Index ${scopeLbl}`;
+  document.getElementById("toolHydrateLbl").textContent = state.folder ? `Hydrate & Index ${scopeLbl}` : "Hydrate & Index (pick folder)";
   document.getElementById("toolThumbsLbl").textContent = `Force Rebuild Thumbs (${scopeLbl})`;
   m.classList.toggle("open");
 }
