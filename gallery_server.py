@@ -1541,7 +1541,7 @@ def _run_hydrate_folder(folder: str) -> int:
         _tool_log(f"  Batch {i // batch_sz + 1}/{total_batches}: {r.stdout.strip()}")
     return 0
 
-def _run_tool_thread(cmds: list[tuple[str, list[str] | callable | None]]):
+def _run_tool_thread(cmds: list[tuple[str, object]]):
     rc = 0
     env = os.environ.copy()
     env.setdefault("HF_HUB_OFFLINE", "1")
