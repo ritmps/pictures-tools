@@ -15,6 +15,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 from datetime import datetime
 from pathlib import Path
 
@@ -1403,6 +1404,161 @@ async def api_explore_save(request: Request):
     out_path.write_text(json.dumps(record, indent=2), encoding="utf-8")
     return JSONResponse({"saved": str(out_path.relative_to(ROOT))})
 
+# --- Background Maintenance Tools Runner ---
+TOOLS_DIR = Path(__file__).resolve().parent
+_TOOL_LOCK = threading.Lock()
+_TOOL_JOB: dict = {
+    "running": False,
+    "id": "",
+    "label": "",
+    "started_at": "",
+    "finished_at": "",
+    "rc": None,
+    "lines": collections.deque(maxlen=400),
+}
+
+def _tool_log(msg: str):
+    with _TOOL_LOCK:
+        _TOOL_JOB["lines"].append(msg)
+
+def _run_validate_db() -> int:
+    _tool_log("Validating index.sqlite against disk (cloud-safe, skips EDEADLK folders)...")
+    conn = sqlite3.connect(DB_PATH)
+    rows = conn.execute("SELECT rel_path, folder FROM images").fetchall()
+    # Test each distinct folder for Google Drive EDEADLK before trusting lexists()
+    bad_folders = set()
+    for folder in {f for _, f in rows}:
+        fp = ROOT / folder
+        try:
+            os.listdir(fp)
+        except OSError as e:
+            if e.errno == 11:  # EDEADLK
+                bad_folders.add(folder)
+    if bad_folders:
+        _tool_log(f"Skipping {len(bad_folders)} folder(s) with Google Drive EDEADLK: {', '.join(sorted(bad_folders)[:5])}")
+    pruned = []
+    for rp, folder in rows:
+        if folder in bad_folders:
+            continue
+        if not os.path.lexists(ROOT / rp):
+            conn.execute("DELETE FROM images WHERE rel_path = ?", (rp,))
+            pruned.append(rp)
+    conn.commit()
+    total = conn.execute("SELECT COUNT(*) FROM images").fetchone()[0]
+    conn.close()
+    for rp in pruned[:25]:
+        _tool_log(f"  Pruned missing: {rp}")
+    if len(pruned) > 25:
+        _tool_log(f"  ... and {len(pruned) - 25} more")
+    _tool_log(f"Validation complete: pruned {len(pruned)} stale row(s); {total:,} images remain in index.")
+    return 0
+
+def _run_tool_thread(cmds: list[tuple[str, list[str] | None]]):
+    rc = 0
+    env = os.environ.copy()
+    env.setdefault("HF_HUB_OFFLINE", "1")
+    env["PYTHONUNBUFFERED"] = "1"
+    env["PICTURES_ROOT"] = str(ROOT)
+    try:
+        for step_label, cmd in cmds:
+            _tool_log(f"==> {step_label}")
+            if cmd is None:
+                rc = _run_validate_db()
+                if rc != 0:
+                    break
+                continue
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(ROOT),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                _tool_log(line.rstrip("\r\n"))
+            rc = proc.wait()
+            if rc != 0:
+                _tool_log(f"[ERROR] Step exited with code {rc}")
+                break
+    except Exception as e:
+        _tool_log(f"[ERROR] {e}")
+        rc = 1
+    finally:
+        with _TOOL_LOCK:
+            _TOOL_JOB["running"] = False
+            _TOOL_JOB["rc"] = rc
+            _TOOL_JOB["finished_at"] = datetime.now().strftime("%H:%M:%S")
+
+async def api_tools_run(request: Request):
+    body = await request.json()
+    action = body.get("action", "")
+    folder = (body.get("folder") or "").strip() or "."
+    force_thumbs = bool(body.get("force_thumbs", False))
+    py = sys.executable
+
+    if action == "ingest_inbox":
+        label = "Ingest & Clean _Inbox"
+        cmds = [("Ingest & clean _Inbox", [py, str(TOOLS_DIR / "ingest_pipeline.py"), "_Inbox"])]
+    elif action == "index_folder":
+        label = f"Index {folder}" + (" (force thumbs)" if force_thumbs else "")
+        cmd = [py, str(TOOLS_DIR / "build_index.py"), folder]
+        if force_thumbs:
+            cmd.append("--force-thumbs")
+        cmds = [(label, cmd)]
+    elif action == "embed":
+        label = "Update CLIP Embeddings"
+        cmds = [(label, [py, str(TOOLS_DIR / "embed_index.py")])]
+    elif action == "dedup":
+        label = "Rescan Duplicates (pHash)"
+        cmds = [(label, [py, str(TOOLS_DIR / "dedup_scan.py")])]
+    elif action == "validate":
+        label = "Validate & Prune Stale DB"
+        cmds = [(label, None)]
+    elif action == "full_pass":
+        label = f"Full Pass ({folder}: Index → Embed → Dedup)"
+        idx_cmd = [py, str(TOOLS_DIR / "build_index.py"), folder]
+        if force_thumbs:
+            idx_cmd.append("--force-thumbs")
+        cmds = [
+            (f"1/3 Index {folder}", idx_cmd),
+            ("2/3 Update CLIP Embeddings", [py, str(TOOLS_DIR / "embed_index.py")]),
+            ("3/3 Rescan Duplicates", [py, str(TOOLS_DIR / "dedup_scan.py")]),
+        ]
+    else:
+        raise HTTPException(400, f"Unknown tool action: {action}")
+
+    with _TOOL_LOCK:
+        if _TOOL_JOB["running"]:
+            raise HTTPException(409, f"Another job is already running: {_TOOL_JOB['label']}")
+        jid = hashlib.sha1(f"{datetime.now().isoformat()}-{action}".encode()).hexdigest()[:8]
+        _TOOL_JOB.update({
+            "running": True,
+            "id": jid,
+            "label": label,
+            "started_at": datetime.now().strftime("%H:%M:%S"),
+            "finished_at": "",
+            "rc": None,
+        })
+        _TOOL_JOB["lines"].clear()
+
+    threading.Thread(target=_run_tool_thread, args=(cmds,), daemon=True).start()
+    return JSONResponse({"ok": True, "id": jid, "label": label})
+
+async def api_tools_status(request: Request):
+    with _TOOL_LOCK:
+        return JSONResponse({
+            "running": _TOOL_JOB["running"],
+            "id": _TOOL_JOB["id"],
+            "label": _TOOL_JOB["label"],
+            "started_at": _TOOL_JOB["started_at"],
+            "finished_at": _TOOL_JOB["finished_at"],
+            "rc": _TOOL_JOB["rc"],
+            "log": "\n".join(_TOOL_JOB["lines"]),
+        })
+
 HTML = """<!doctype html>
 <html lang="en">
 <head>
@@ -1467,6 +1623,13 @@ HTML = """<!doctype html>
   .analysis-grid { display:grid; grid-template-columns:280px 1fr; gap:16px; align-items:start; }
   @media (max-width:900px){ .analysis-grid { grid-template-columns:1fr; } }
   .metric-row { display:flex; justify-content:space-between; padding:4px 0; border-bottom:1px solid #1e242c; font-size:12.5px; }
+  .tools-wrap { position:relative; display:inline-block; }
+  .tools-menu { position:absolute; right:0; top:calc(100% + 6px); min-width:255px; background:var(--card); border:1px solid var(--border); border-radius:10px; padding:6px; box-shadow:0 12px 32px rgba(0,0,0,.55); display:none; z-index:40; }
+  .tools-menu.open { display:flex; flex-direction:column; gap:3px; }
+  .tools-item { background:transparent; color:var(--text); border:none; border-radius:7px; padding:8px 10px; text-align:left; font-size:12.5px; cursor:pointer; display:flex; justify-content:space-between; align-items:center; gap:8px; }
+  .tools-item:hover { background:#1e242c; color:var(--accent); }
+  .tools-sep { height:1px; background:var(--border); margin:4px 2px; }
+  .tool-log { background:#090b0e; border:1px solid var(--border); border-radius:8px; padding:10px 12px; font-family:ui-monospace, monospace; font-size:11.5px; line-height:1.45; color:#cfd6e0; max-height:55vh; overflow:auto; white-space:pre-wrap; word-break:break-word; }
 </style>
 </head>
 <body>
@@ -1489,6 +1652,20 @@ HTML = """<!doctype html>
   <button class="btn sec" id="brainstormBtn" title="Shuffle images randomly (click again to reshuffle; Reset to restore order)">Brainstorm</button>
   <button class="btn sec" id="clearBtn">Reset</button>
   <button class="btn sec" id="helpBtn" onclick="toggleHelp()" title="Keyboard shortcuts (?)">?</button>
+  <div class="tools-wrap">
+    <button class="btn sec" id="toolsBtn" onclick="toggleToolsMenu(event)">Tools ▾</button>
+    <div class="tools-menu" id="toolsMenu">
+      <button class="tools-item" onclick="runTool('ingest_inbox')"><span>Ingest &amp; Clean _Inbox</span><span class="sub">hygiene</span></button>
+      <button class="tools-item" onclick="runTool('index_folder')"><span id="toolIndexLbl">Index Current Folder</span><span class="sub">SQLite</span></button>
+      <button class="tools-item" onclick="runTool('index_folder', true)"><span id="toolThumbsLbl">Force Rebuild Thumbs</span><span class="sub">EXIF/alpha</span></button>
+      <button class="tools-item" onclick="runTool('embed')"><span>Update CLIP Embeddings</span><span class="sub">MPS</span></button>
+      <button class="tools-item" onclick="runTool('dedup')"><span>Rescan Duplicates</span><span class="sub">pHash</span></button>
+      <button class="tools-item" onclick="runTool('validate')"><span>Validate &amp; Prune Stale DB</span><span class="sub">cloud-safe</span></button>
+      <div class="tools-sep"></div>
+      <button class="tools-item" onclick="runTool('full_pass')"><span><b>Full Pass</b> (Index → Embed → Dedup)</span></button>
+      <button class="tools-item" id="toolShowLogBtn" style="display:none" onclick="openToolsModal()"><span>View Last / Active Job Log</span><span class="sub">log</span></button>
+    </div>
+  </div>
   <span id="simBar" style="display:none;align-items:center;gap:6px;font-size:12px;">
     <span class="chip active" id="simChip" style="cursor:pointer;" onclick="clearSimilar()" title="Clear More Like This filter"></span>
     <label style="display:flex;align-items:center;gap:4px;color:var(--muted);white-space:nowrap;">
@@ -1661,6 +1838,18 @@ HTML = """<!doctype html>
         <div class="metric-row"><span>Restart trajectory</span><span class="kbd">r</span></div>
       </div>
     </div>
+  </div>
+</div>
+<div class="modal" id="toolsModal" onclick="closeToolsModal()">
+  <div class="modal-inner" onclick="event.stopPropagation()" style="max-width:740px;display:block;padding:18px 20px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px;">
+      <div style="display:flex;align-items:center;gap:10px;">
+        <h2 style="margin:0;font-size:15.5px;" id="toolModalTitle">Maintenance Job</h2>
+        <span class="chip" id="toolModalBadge">Idle</span>
+      </div>
+      <button class="btn sec" style="padding:4px 10px;font-size:12px;" onclick="closeToolsModal()">Close <span class="kbd">Esc</span></button>
+    </div>
+    <pre class="tool-log" id="toolLogPre">Waiting for output...</pre>
   </div>
 </div>
 <script>
@@ -1847,6 +2036,76 @@ function toggleHelp(force) {
   if (typeof force === "boolean") hm.classList.toggle("open", force);
   else hm.classList.toggle("open");
 }
+let _toolPollTimer = null;
+function toggleToolsMenu(e) {
+  if (e) e.stopPropagation();
+  const m = document.getElementById("toolsMenu");
+  const scopeLbl = state.folder ? `"${state.folder.split('/').pop()}"` : "All (.)";
+  document.getElementById("toolIndexLbl").textContent = `Index ${scopeLbl}`;
+  document.getElementById("toolThumbsLbl").textContent = `Force Rebuild Thumbs (${scopeLbl})`;
+  m.classList.toggle("open");
+}
+document.addEventListener("click", () => {
+  const m = document.getElementById("toolsMenu");
+  if (m) m.classList.remove("open");
+});
+function openToolsModal() {
+  document.getElementById("toolsMenu").classList.remove("open");
+  document.getElementById("toolsModal").classList.add("open");
+  pollToolStatus();
+}
+function closeToolsModal() {
+  document.getElementById("toolsModal").classList.remove("open");
+}
+async function runTool(action, forceThumbs=false) {
+  document.getElementById("toolsMenu").classList.remove("open");
+  const r = await fetch("/api/tools/run", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({ action, folder: state.folder || ".", force_thumbs: forceThumbs }),
+  });
+  if (!r.ok) {
+    alert(await r.text());
+    openToolsModal();
+    return;
+  }
+  document.getElementById("toolShowLogBtn").style.display = "flex";
+  openToolsModal();
+}
+async function pollToolStatus() {
+  clearTimeout(_toolPollTimer);
+  const r = await fetch("/api/tools/status");
+  if (!r.ok) return;
+  const s = await r.json();
+  const btn = document.getElementById("toolsBtn");
+  const badge = document.getElementById("toolModalBadge");
+  const pre = document.getElementById("toolLogPre");
+  if (s.label) {
+    document.getElementById("toolShowLogBtn").style.display = "flex";
+    document.getElementById("toolModalTitle").textContent = s.label;
+  }
+  pre.textContent = s.log || "(starting...)";
+  pre.scrollTop = pre.scrollHeight;
+  if (s.running) {
+    btn.textContent = "Tools ●";
+    btn.className = "btn";
+    badge.textContent = `Running (since ${s.started_at})`;
+    badge.style.color = "#6ea8fe";
+    _toolPollTimer = setTimeout(pollToolStatus, 700);
+  } else {
+    btn.textContent = "Tools ▾";
+    btn.className = "btn sec";
+    if (s.rc === 0) {
+      badge.textContent = `Done ✓ (${s.finished_at})`;
+      badge.style.color = "#7ee787";
+      loadStats();
+      if (activeTab === "dups") loadDups(true);
+    } else if (s.rc != null) {
+      badge.textContent = `Failed (rc=${s.rc})`;
+      badge.style.color = "#ff8080";
+    }
+  }
+}
 function stepModal(delta) {
   if (!state.items.length || state.currentIdx < 0) return;
   const next = state.currentIdx + delta;
@@ -1857,11 +2116,13 @@ function stepModal(delta) {
 document.getElementById("modal").onclick = closeModal;
 document.addEventListener("keydown", e => {
   const helpOpen = document.getElementById("helpModal").classList.contains("open");
+  const toolsOpen = document.getElementById("toolsModal").classList.contains("open");
   const modalOpen = document.getElementById("modal").classList.contains("open");
   const tag = (e.target && e.target.tagName) || "";
   const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
 
   if (e.key === "Escape") {
+    if (toolsOpen) { closeToolsModal(); return; }
     if (helpOpen) { toggleHelp(false); return; }
     if (modalOpen) { closeModal(); return; }
     if (typing) { e.target.blur(); return; }
@@ -1870,7 +2131,7 @@ document.addEventListener("keydown", e => {
   if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
 
   if (e.key === "?") { e.preventDefault(); toggleHelp(); return; }
-  if (helpOpen) return;
+  if (helpOpen || toolsOpen) return;
 
   if (modalOpen) {
     const k = e.key.toLowerCase();
@@ -2523,6 +2784,8 @@ app = Starlette(routes=[
     Route("/api/explore/gallery", api_explore_gallery, methods=["POST"]),
     Route("/api/explore/analyze", api_explore_analyze, methods=["POST"]),
     Route("/api/explore/save", api_explore_save, methods=["POST"]),
+    Route("/api/tools/run", api_tools_run, methods=["POST"]),
+    Route("/api/tools/status", api_tools_status),
     Route("/thumbs/{thumb_name}", serve_thumb),
     Route("/raw/{rel_path:path}", serve_raw),
 ])
