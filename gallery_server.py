@@ -508,6 +508,52 @@ async def api_reveal(request: Request):
         subprocess.Popen(["open", "-a", "Finder"])
     return JSONResponse({"ok": True, "revealed": str(target.relative_to(ROOT)), "fallback_parent": target != p})
 
+async def api_copy_image(request: Request):
+    """Copy full-res image (or cached thumb fallback) to the macOS clipboard as PNG for ⌘V pasting."""
+    body = await request.json()
+    rel_path = body.get("rel_path", "")
+    thumb_name = body.get("thumb_name", "")
+    p = (ROOT / rel_path).resolve()
+    src = None
+    used_thumb = False
+
+    if rel_path and str(p).startswith(str(ROOT)) and os.path.lexists(p):
+        try:
+            st = p.lstat()
+            if st.st_size > 0 and st.st_blocks == 0 and cfg.hydrate_bin.exists():
+                subprocess.run([str(cfg.hydrate_bin), "--timeout", "15", str(p)], capture_output=True)
+            with Image.open(p) as _chk:
+                _chk.load()
+            src = p
+        except Exception:
+            src = None
+
+    if src is None and thumb_name:
+        tp = (THUMBS_DIR / thumb_name).resolve()
+        if tp.is_file() and tp.parent == THUMBS_DIR.resolve():
+            src = tp
+            used_thumb = True
+
+    if src is None:
+        raise HTTPException(404, "Image not available locally or in thumbnail cache")
+
+    tmp_png = Path("/tmp/pictures_gallery_clipboard.png")
+    with Image.open(src) as im:
+        im = ImageOps.exif_transpose(im)
+        rgb = to_display_rgb(im)
+        rgb.thumbnail((2048, 2048), Image.Resampling.LANCZOS)
+        rgb.save(tmp_png, "PNG")
+
+    if sys.platform == "darwin":
+        subprocess.run(
+            ["osascript", "-e", f'set the clipboard to (read (POSIX file "{tmp_png}") as «class PNGf»)'],
+            check=True,
+            capture_output=True,
+        )
+    else:
+        raise HTTPException(501, "System image clipboard copy is currently implemented for macOS")
+    return JSONResponse({"ok": True, "used_thumb": used_thumb})
+
 async def api_inbox(request: Request):
     """Return a batch of _Inbox images with top-3 CLIP suggested folders & nearest visual neighbors."""
     import torch
@@ -1797,11 +1843,22 @@ HTML = """<!doctype html>
           <button class="btn" id="mMoveBtn" onclick="refileFromModal()">Move</button>
         </div>
       </div>
-      <div style="display:flex;gap:8px;margin-top:6px;flex-wrap:wrap;">
+      <div style="display:flex;gap:8px;margin-top:6px;flex-wrap:wrap;align-items:center;">
         <button class="btn" id="mSimilar" onclick="moreLikeThis()">More Like This</button>
+        <div class="tools-wrap">
+          <button class="btn sec" id="mPostBtn" onclick="togglePostMenu(event)">Post to ▾</button>
+          <div class="tools-menu" id="postMenu" style="bottom:calc(100% + 6px);top:auto;left:0;right:auto;min-width:215px;">
+            <button class="tools-item" onclick="postCurrentTo('bluesky')"><span>Bluesky</span><span class="sub">copy + compose</span></button>
+            <button class="tools-item" onclick="postCurrentTo('tumblr')"><span>Tumblr</span><span class="sub">copy + compose</span></button>
+            <div class="tools-sep"></div>
+            <button class="tools-item" onclick="postCurrentTo('copy_img')"><span>Copy Image</span><span class="sub">⌘V anywhere</span></button>
+            <button class="tools-item" onclick="postCurrentTo('copy_txt')"><span>Copy Caption &amp; Tags</span><span class="sub">text</span></button>
+          </div>
+        </div>
         <button class="btn sec" id="mReveal">Reveal in Finder</button>
         <button class="btn sec" onclick="closeModal()">Close</button>
       </div>
+      <div class="sub" id="mPostHint" style="font-size:11px;color:#7ee787;min-height:14px;"></div>
     </div>
   </div>
 </div>
@@ -1977,6 +2034,8 @@ function openModal(item, idx = -1) {
   }
   document.getElementById("mSubfolder").innerHTML = '<option value="">Subfolder...</option>';
   document.getElementById("mBucket").value = "";
+  document.getElementById("mPostHint").textContent = "";
+  document.getElementById("postMenu").classList.remove("open");
   document.getElementById("modal").classList.add("open");
 }
 function updateSimBar() {
@@ -2048,7 +2107,70 @@ function toggleToolsMenu(e) {
 document.addEventListener("click", () => {
   const m = document.getElementById("toolsMenu");
   if (m) m.classList.remove("open");
+  const pm = document.getElementById("postMenu");
+  if (pm) pm.classList.remove("open");
 });
+function togglePostMenu(e) {
+  if (e) e.stopPropagation();
+  document.getElementById("postMenu").classList.toggle("open");
+}
+function buildPostDraft(item) {
+  const title = (item.title || "").trim();
+  const artist = (item.artist || "").trim();
+  const era = (item.era || "").trim();
+  let line = title || item.filename || "";
+  if (artist && !line.toLowerCase().includes(artist.toLowerCase())) {
+    line = line ? `${line} — ${artist}` : artist;
+  }
+  if (era) line += ` (${era})`;
+  const tags = (item.keywords || "").split(",").map(x => x.trim()).filter(Boolean).slice(0, 6);
+  const hashTags = tags.map(t => "#" + t.replace(/[^a-zA-Z0-9]+/g, "")).filter(t => t.length > 1).join(" ");
+  return { caption: line, tags, hashTags };
+}
+async function postCurrentTo(target) {
+  document.getElementById("postMenu").classList.remove("open");
+  const item = state.currentItem;
+  if (!item) return;
+  const hint = document.getElementById("mPostHint");
+  const { caption, tags, hashTags } = buildPostDraft(item);
+
+  if (target === "copy_txt") {
+    const full = hashTags ? `${caption}\n\n${hashTags}` : caption;
+    await navigator.clipboard.writeText(full);
+    hint.textContent = "Copied caption & tags to clipboard ✓";
+    return;
+  }
+
+  hint.textContent = "Copying image to clipboard...";
+  const r = await fetch("/api/copy_image", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({ rel_path: item.rel_path, thumb_name: item.thumb_name || "" }),
+  });
+  if (!r.ok) {
+    hint.textContent = "";
+    alert("Could not copy image: " + await r.text());
+    return;
+  }
+  const res = await r.json();
+  const note = res.used_thumb ? " (cached preview)" : "";
+
+  if (target === "copy_img") {
+    hint.textContent = `Image copied to clipboard${note} — press ⌘V anywhere ✓`;
+    return;
+  }
+  if (target === "bluesky") {
+    const text = caption;
+    window.open("https://bsky.app/intent/compose?text=" + encodeURIComponent(text), "_blank", "noopener");
+    hint.textContent = `Image copied${note} — press ⌘V in Bluesky to attach ✓`;
+  } else if (target === "tumblr") {
+    const qp = new URLSearchParams();
+    if (caption) qp.set("caption", caption);
+    if (tags.length) qp.set("tags", tags.join(","));
+    window.open("https://www.tumblr.com/new/photo?" + qp.toString(), "_blank", "noopener");
+    hint.textContent = `Image copied${note} — press ⌘V in Tumblr to attach ✓`;
+  }
+}
 function openToolsModal() {
   document.getElementById("toolsMenu").classList.remove("open");
   document.getElementById("toolsModal").classList.add("open");
@@ -2772,6 +2894,7 @@ app = Starlette(routes=[
     Route("/api/images", api_images),
     Route("/api/similar", api_similar),
     Route("/api/reveal", api_reveal, methods=["POST"]),
+    Route("/api/copy_image", api_copy_image, methods=["POST"]),
     Route("/api/inbox", api_inbox),
     Route("/api/inbox/move", api_inbox_move, methods=["POST"]),
     Route("/api/misfiled", api_misfiled),
