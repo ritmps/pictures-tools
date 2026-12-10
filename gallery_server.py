@@ -180,6 +180,7 @@ async def api_images(request: Request):
     include_subs = qp.get("subfolders", "0") == "1"
     tag = qp.get("tag", "")
     similar_to = qp.get("similar_to", "").strip()
+    sort_mode = qp.get("sort", "").strip()
     try:
         min_sim = max(0.0, min(0.99, float(qp.get("min_sim", "0") or 0)))
     except ValueError:
@@ -244,7 +245,7 @@ async def api_images(request: Request):
                 params_k.append(f"%{tag.strip().lower()}%")
 
             rows = conn.execute(
-                f"""SELECT rel_path, folder, filename, width, height, artist, title, description, medium, era, keywords, thumb_name
+                f"""SELECT rel_path, folder, filename, width, height, mtime, artist, title, description, medium, era, keywords, thumb_name
                     FROM images WHERE {' AND '.join(where_k)}""",
                 params_k,
             ).fetchall()
@@ -268,6 +269,8 @@ async def api_images(request: Request):
             if seed > 0:
                 import random
                 random.Random(seed).shuffle(filtered)
+            elif sort_mode == "recent":
+                filtered.sort(key=lambda x: -(x.get("mtime") or 0))
             return JSONResponse({"total": len(filtered), "items": filtered[offset : offset + limit]})
 
         emb = get_embeddings()
@@ -301,7 +304,7 @@ async def api_images(request: Request):
 
         placeholders = ",".join("?" * len(ranked_paths))
         rows = conn.execute(
-            f"""SELECT rel_path, folder, filename, width, height, artist, title, description, medium, era, keywords, thumb_name
+            f"""SELECT rel_path, folder, filename, width, height, mtime, artist, title, description, medium, era, keywords, thumb_name
                 FROM images WHERE rel_path IN ({placeholders})""",
             ranked_paths,
         ).fetchall()
@@ -321,6 +324,8 @@ async def api_images(request: Request):
         if seed > 0:
             import random
             random.Random(seed).shuffle(filtered)
+        elif sort_mode == "recent":
+            filtered.sort(key=lambda x: -(x.get("mtime") or 0))
         return JSONResponse({"total": len(filtered), "items": filtered[offset : offset + limit]})
 
     # Visual semantic search via CLIP text-to-image cosine similarity
@@ -340,7 +345,7 @@ async def api_images(request: Request):
             return JSONResponse({"total": 0, "items": []})
         placeholders = ",".join("?" * len(ranked_paths))
         rows = conn.execute(
-            f"""SELECT rel_path, folder, filename, width, height, artist, title, description, medium, era, keywords, thumb_name
+            f"""SELECT rel_path, folder, filename, width, height, mtime, artist, title, description, medium, era, keywords, thumb_name
                 FROM images WHERE rel_path IN ({placeholders})""",
             ranked_paths,
         ).fetchall()
@@ -359,6 +364,8 @@ async def api_images(request: Request):
         if seed > 0:
             import random
             random.Random(seed).shuffle(filtered)
+        elif sort_mode == "recent":
+            filtered.sort(key=lambda x: -(x.get("mtime") or 0))
         return JSONResponse({"total": len(filtered), "items": filtered[offset : offset + limit]})
 
     where = []
@@ -386,11 +393,14 @@ async def api_images(request: Request):
     if seed > 0:
         order_sql = "ORDER BY ((((rowid * 2654435761 + ?) & 2147483647) * 2246822519) & 2147483647)"
         query_params = params + [seed, limit, offset]
+    elif sort_mode == "recent":
+        order_sql = "ORDER BY mtime DESC, rel_path"
+        query_params = params + [limit, offset]
     else:
         order_sql = "ORDER BY (keywords != '') DESC, folder, filename"
         query_params = params + [limit, offset]
     rows = conn.execute(
-        f"""SELECT rel_path, folder, filename, width, height, artist, title, description, medium, era, keywords, thumb_name
+        f"""SELECT rel_path, folder, filename, width, height, mtime, artist, title, description, medium, era, keywords, thumb_name
             FROM images {where_sql}
             {order_sql}
             LIMIT ? OFFSET ?""",
@@ -1754,6 +1764,7 @@ HTML = """<!doctype html>
   <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:4px;cursor:pointer;white-space:nowrap;">
     <input id="subfolders" type="checkbox" /> Subfolders
   </label>
+  <button class="btn sec" id="recentBtn" title="Show newly added / recently modified images first (n)">Recent</button>
   <button class="btn sec" id="brainstormBtn" title="Shuffle images randomly (click again to reshuffle; Reset to restore order)">Brainstorm</button>
   <button class="btn sec" id="clearBtn">Reset</button>
   <button class="btn sec" id="helpBtn" onclick="toggleHelp()" title="Keyboard shortcuts (?)">?</button>
@@ -1937,6 +1948,7 @@ HTML = """<!doctype html>
         <div class="metric-row"><span>Switch tabs (Gallery → Dups)</span><span><span class="kbd">1</span>–<span class="kbd">5</span></span></div>
         <div class="sub" style="font-weight:600;margin:14px 0 6px;color:var(--text);">Gallery Mode</div>
         <div class="metric-row"><span>Brainstorm (shuffle / reshuffle)</span><span class="kbd">b</span></div>
+        <div class="metric-row"><span>Recent / newly added first</span><span class="kbd">n</span></div>
         <div class="metric-row"><span>Toggle Keyword / Visual (CLIP)</span><span class="kbd">v</span></div>
         <div class="metric-row"><span>Expand / collapse tag bar</span><span class="kbd">t</span></div>
         <div class="metric-row"><span>Reset filters &amp; shuffle</span><span class="kbd">r</span></div>
@@ -1970,7 +1982,7 @@ HTML = """<!doctype html>
   </div>
 </div>
 <script>
-let state = { q:"", mode:"fts", folder:"", subfolders:false, tag:"", similarTo:"", similarLabel:"", minSim:0.20, seed:0, offset:0, limit:100, total:0, loading:false, reqId:0, items:[], currentIdx:-1, currentItem:null, allTags:[], tagSort:"count", tagFilter:"", folderTree:{} };
+let state = { q:"", mode:"fts", folder:"", subfolders:false, tag:"", similarTo:"", similarLabel:"", minSim:0.20, sort:"", seed:0, offset:0, limit:100, total:0, loading:false, reqId:0, items:[], currentIdx:-1, currentItem:null, allTags:[], tagSort:"count", tagFilter:"", folderTree:{} };
 const grid = document.getElementById("grid");
 const stat = document.getElementById("stat");
 const moreBtn = document.getElementById("moreBtn");
@@ -2026,7 +2038,7 @@ async function loadImages(reset=false) {
   if (reset) { state.offset = 0; state.total = 0; state.items = []; grid.innerHTML = ""; }
   moreBtn.textContent = "Loading...";
   try {
-    const params = new URLSearchParams({ q:state.q, mode:state.mode, folder:state.folder, subfolders:state.subfolders ? "1" : "0", tag:state.tag, similar_to:state.similarTo, min_sim:state.similarTo ? String(state.minSim) : "0", seed:state.seed ? String(state.seed) : "0", limit:state.limit, offset:state.offset });
+    const params = new URLSearchParams({ q:state.q, mode:state.mode, folder:state.folder, subfolders:state.subfolders ? "1" : "0", tag:state.tag, similar_to:state.similarTo, min_sim:state.similarTo ? String(state.minSim) : "0", sort:state.sort, seed:state.seed ? String(state.seed) : "0", limit:state.limit, offset:state.offset });
     const data = await (await fetch("/api/images?" + params)).json();
     if (reqId !== state.reqId) return;
     state.total = data.total;
@@ -2037,7 +2049,11 @@ async function loadImages(reset=false) {
       state.items.push(item);
       const c = document.createElement("div");
       c.className = "card";
-      const subText = item.sim != null ? `${item.folder} · sim ${item.sim}` : (item.artist || item.folder);
+      let subText = item.sim != null ? `${item.folder} · sim ${item.sim}` : (item.artist || item.folder);
+      if (state.sort === "recent" && item.mtime) {
+        const dt = new Date(item.mtime * 1000).toLocaleDateString(undefined, { month:"short", day:"numeric" });
+        subText = `${dt} · ${item.folder}`;
+      }
       c.innerHTML = `<img loading="lazy" src="/thumbs/${item.thumb_name}" alt="" />
         <div class="meta">
           <div class="title">${item.title || item.filename}</div>
@@ -2335,6 +2351,7 @@ document.addEventListener("keydown", e => {
   if (activeTab === "gallery") {
     const k = e.key.toLowerCase();
     if (k === "b") { e.preventDefault(); brainstormBtn.click(); }
+    else if (k === "n") { e.preventDefault(); recentBtn.click(); }
     else if (k === "v") {
       e.preventDefault();
       const sel = document.getElementById("mode");
@@ -2390,8 +2407,24 @@ document.getElementById("folder").addEventListener("change", e => { state.folder
 document.getElementById("subfolders").addEventListener("change", e => { state.subfolders = e.target.checked; onFilterChange(); });
 document.getElementById("tagFilter").addEventListener("input", e => { state.tagFilter = e.target.value; renderTags(); });
 document.getElementById("tagSort").addEventListener("change", e => { state.tagSort = e.target.value; renderTags(); });
+const recentBtn = document.getElementById("recentBtn");
+recentBtn.onclick = () => {
+  state.sort = state.sort === "recent" ? "" : "recent";
+  if (state.sort === "recent") {
+    state.seed = 0;
+    brainstormBtn.className = "btn sec"; brainstormBtn.textContent = "Brainstorm";
+    recentBtn.className = "btn"; recentBtn.textContent = "Recent ↓";
+  } else {
+    recentBtn.className = "btn sec"; recentBtn.textContent = "Recent";
+  }
+  switchTab("gallery");
+  window.scrollTo({ top: 0, behavior: "smooth" });
+  loadImages(true);
+};
 const brainstormBtn = document.getElementById("brainstormBtn");
 brainstormBtn.onclick = () => {
+  state.sort = "";
+  recentBtn.className = "btn sec"; recentBtn.textContent = "Recent";
   state.seed = Math.floor(Math.random() * 2147483646) + 1;
   brainstormBtn.className = "btn";
   brainstormBtn.textContent = "Brainstorm ↻";
@@ -2400,7 +2433,8 @@ brainstormBtn.onclick = () => {
   loadImages(true);
 };
 document.getElementById("clearBtn").onclick = () => {
-  state.q = ""; state.folder = ""; state.subfolders = false; state.tag = ""; state.tagFilter = ""; state.similarTo = ""; state.similarLabel = ""; state.seed = 0;
+  state.q = ""; state.folder = ""; state.subfolders = false; state.tag = ""; state.tagFilter = ""; state.similarTo = ""; state.similarLabel = ""; state.sort = ""; state.seed = 0;
+  recentBtn.className = "btn sec"; recentBtn.textContent = "Recent";
   updateSimBar();
   brainstormBtn.className = "btn sec"; brainstormBtn.textContent = "Brainstorm";
   document.getElementById("q").value = ""; document.getElementById("folder").value = ""; document.getElementById("subfolders").checked = false; document.getElementById("tagFilter").value = "";
