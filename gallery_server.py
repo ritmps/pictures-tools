@@ -1908,9 +1908,10 @@ HTML = """<!doctype html>
       <div class="sub" id="mPath" style="white-space:normal;word-break:break-all;margin-top:auto;"></div>
       <div style="border-top:1px solid var(--border);padding-top:10px;display:flex;flex-direction:column;gap:6px;">
         <div style="font-size:11px;color:var(--muted);font-weight:600;">REFILE TO FOLDER</div>
-        <div style="display:flex;gap:6px;flex-wrap:wrap;">
-          <select id="mBucket" style="width:130px;" onchange="populateSubfolderSelect(this, state.folderTree)"></select>
-          <select id="mSubfolder" style="flex:1;min-width:140px;"><option value="">Subfolder...</option></select>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;" id="mPicker">
+          <select id="mBucket" style="flex:1;min-width:110px;" onchange="onPickerL1(this, state.folderTree)"></select>
+          <select id="mGroup" style="flex:1;min-width:120px;" onchange="onPickerL2(this, state.folderTree)" disabled><option value="">Group...</option></select>
+          <select id="mSubfolder" style="flex:1;min-width:120px;" disabled><option value="">Subgroup...</option></select>
           <button class="btn" id="mMoveBtn" onclick="refileFromModal()">Move</button>
         </div>
       </div>
@@ -2108,8 +2109,11 @@ function openModal(item, idx = -1) {
     b.onclick = () => { closeModal(); state.tag = k; loadStats(); loadImages(true); };
     mt.appendChild(b);
   }
-  document.getElementById("mSubfolder").innerHTML = '<option value="">Subfolder...</option>';
   document.getElementById("mBucket").value = "";
+  const mg = document.getElementById("mGroup");
+  mg.innerHTML = '<option value="">Group...</option>'; mg.disabled = true;
+  const ms = document.getElementById("mSubfolder");
+  ms.innerHTML = '<option value="">Subgroup...</option>'; ms.disabled = true;
   document.getElementById("mPostHint").textContent = "";
   document.getElementById("postMenu").classList.remove("open");
   document.getElementById("modal").classList.add("open");
@@ -2146,7 +2150,7 @@ async function moreLikeThis() {
 }
 
 async function refileFromModal() {
-  const dest = document.getElementById("mSubfolder").value;
+  const dest = resolvePickerDest(document.getElementById("mPicker"));
   if (!dest || !state.currentItem) return;
   const btn = document.getElementById("mMoveBtn");
   btn.disabled = true; btn.textContent = "Moving...";
@@ -2456,19 +2460,64 @@ function buildBucketOptions(tree) {
   return '<option value="">Bucket...</option>' + Object.keys(tree).sort().map(b => `<option value="${b}">${b}</option>`).join("");
 }
 
-function populateSubfolderSelect(bucketSel, tree) {
-  const subSel = bucketSel.nextElementSibling;
-  const bucket = bucketSel.value;
+function onPickerL1(l1Sel, tree) {
+  const l2Sel = l1Sel.nextElementSibling;
+  const l3Sel = l2Sel.nextElementSibling;
+  const bucket = l1Sel.value;
+  l3Sel.innerHTML = '<option value="">Subgroup...</option>';
+  l3Sel.disabled = true;
   if (!bucket || !tree[bucket]) {
-    subSel.innerHTML = '<option value="">Subfolder...</option>';
+    l2Sel.innerHTML = '<option value="">Group...</option>';
+    l2Sel.disabled = true;
     return;
   }
-  subSel.innerHTML = tree[bucket].map(full => {
+  const l2Set = new Set();
+  for (const full of tree[bucket]) {
     const parts = full.split("/");
-    const depth = parts.length - 1;
-    const label = depth === 0 ? `${full} (root)` : `${"\u00A0\u00A0".repeat(depth - 1)}${depth > 1 ? "└ " : ""}${parts.slice(1).join(" / ")}`;
-    return `<option value="${full}">${label}</option>`;
-  }).join("");
+    if (parts.length >= 2) l2Set.add(parts[0] + "/" + parts[1]);
+  }
+  const l2List = [...l2Set].sort();
+  if (!l2List.length) {
+    l2Sel.innerHTML = `<option value="">(root: ${bucket})</option>`;
+    l2Sel.disabled = true;
+    return;
+  }
+  l2Sel.disabled = false;
+  l2Sel.innerHTML = `<option value="">(root: ${bucket})</option>` + l2List.map(p => `<option value="${p}">${p.split("/")[1]}</option>`).join("");
+}
+
+function onPickerL2(l2Sel, tree) {
+  const l1Sel = l2Sel.previousElementSibling;
+  const l3Sel = l2Sel.nextElementSibling;
+  const bucket = l1Sel.value;
+  const group = l2Sel.value;
+  if (!bucket || !group || !tree[bucket]) {
+    l3Sel.innerHTML = '<option value="">Subgroup...</option>';
+    l3Sel.disabled = true;
+    return;
+  }
+  const prefix = group + "/";
+  const l3Set = new Set();
+  for (const full of tree[bucket]) {
+    if (full.startsWith(prefix)) {
+      const rest = full.slice(prefix.length).split("/")[0];
+      if (rest) l3Set.add(prefix + rest);
+    }
+  }
+  const l3List = [...l3Set].sort();
+  if (!l3List.length) {
+    l3Sel.innerHTML = '<option value="">(none)</option>';
+    l3Sel.disabled = true;
+    return;
+  }
+  l3Sel.disabled = false;
+  l3Sel.innerHTML = `<option value="">(stay in ${group.split("/")[1]})</option>` + l3List.map(p => `<option value="${p}">${p.split("/")[2]}</option>`).join("");
+}
+
+function resolvePickerDest(container) {
+  const sels = container.querySelectorAll("select");
+  if (sels.length < 3) return "";
+  return sels[2].value || sels[1].value || sels[0].value || "";
 }
 function switchTab(tab) {
   activeTab = tab;
@@ -2873,9 +2922,10 @@ async function loadMisfiled(reset=false) {
         <div style="font-size:12.5px;">Currently in: <b style="color:#ffb86c">${item.current_folder}</b> <span class="sub">(fit ${item.current_score.toFixed(2)}, margin +${item.margin.toFixed(2)})</span></div>
         ${sugBtns}
         <div style="display:flex;gap:6px;margin-top:4px;flex-wrap:wrap;">
-          <select style="width:155px;" onchange="populateSubfolderSelect(this, misfiledState.folderTree)">${bucketOpts}</select>
-          <select style="flex:1;min-width:180px;"><option value="">Subfolder...</option></select>
-          <button class="btn sec" onclick="const s=this.previousElementSibling.value; if(s) relocateItem(this, ${JSON.stringify(item.rel_path).replace(/"/g,'&quot;')}, s)">Move</button>
+          <select style="width:130px;" onchange="onPickerL1(this, misfiledState.folderTree)">${bucketOpts}</select>
+          <select style="width:155px;" onchange="onPickerL2(this, misfiledState.folderTree)" disabled><option value="">Group...</option></select>
+          <select style="flex:1;min-width:140px;" disabled><option value="">Subgroup...</option></select>
+          <button class="btn sec" onclick="const d=resolvePickerDest(this.parentElement); if(d) relocateItem(this, ${JSON.stringify(item.rel_path).replace(/"/g,'&quot;')}, d)">Move</button>
           <button class="btn sec" onclick="revealInFinder(${JSON.stringify(item.rel_path).replace(/"/g,'&quot;')})">Show in Finder</button>
           <button class="btn sec" onclick="this.closest('div[style*=grid-template-columns]').remove()">Keep where it is</button>
         </div>
@@ -2939,9 +2989,10 @@ async function loadInbox(reset=false) {
         <div style="font-size:12px;color:var(--muted);font-weight:600;">TOP CLIP-SUGGESTED FOLDERS (click to move)</div>
         ${sugBtns || '<div class="sub">No suggestions</div>'}
         <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap;">
-          <select style="width:155px;" onchange="populateSubfolderSelect(this, inboxState.folderTree)">${bucketOpts}</select>
-          <select style="flex:1;min-width:180px;"><option value="">Subfolder...</option></select>
-          <button class="btn sec" onclick="const s=this.previousElementSibling.value; if(s) fileInboxItem(this, ${JSON.stringify(item.rel_path).replace(/"/g,'&quot;')}, s)">Move</button>
+          <select style="width:130px;" onchange="onPickerL1(this, inboxState.folderTree)">${bucketOpts}</select>
+          <select style="width:155px;" onchange="onPickerL2(this, inboxState.folderTree)" disabled><option value="">Group...</option></select>
+          <select style="flex:1;min-width:140px;" disabled><option value="">Subgroup...</option></select>
+          <button class="btn sec" onclick="const d=resolvePickerDest(this.parentElement); if(d) fileInboxItem(this, ${JSON.stringify(item.rel_path).replace(/"/g,'&quot;')}, d)">Move</button>
           <button class="btn sec" style="color:#ff8080" onclick="fileInboxItem(this, ${JSON.stringify(item.rel_path).replace(/"/g,'&quot;')}, '_Inbox/_Trash')">Trash</button>
         </div>
       </div>
