@@ -21,6 +21,10 @@ from pathlib import Path
 
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
+# Ensure Homebrew / local bins are on PATH when launched from a macOS GUI .app
+_extra_bins = ["/opt/homebrew/bin", "/usr/local/bin", str(Path.home() / ".local" / "bin")]
+_cur_path = os.environ.get("PATH", "").split(":")
+os.environ["PATH"] = ":".join([b for b in _extra_bins if os.path.isdir(b) and b not in _cur_path] + _cur_path)
 
 import numpy as np
 from PIL import Image, ImageOps, ImageStat
