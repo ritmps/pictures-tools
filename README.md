@@ -67,6 +67,7 @@ You can also override paths on the fly with `PICTURES_ROOT` and `PICTURES_CACHE`
 - `auto_filer.py <image_or_folder> [--top 3]` — Suggests top-3 target folders using blended CLIP centroid + kNN voting.
 - `audit_folder.py <subdir>` — Audits formats, resolutions, XMP/IPTC coverage, filename quality, and duplicates.
 - `hydrate.swift` — macOS helper (`swiftc -O hydrate.swift -o ~/.venvs/pictures-tools/bin/gdrive-hydrate`) for Google Drive FileProvider on-demand hydration.
+- `make-macos-app.sh [LIBRARY_ROOT] [APP_OUT_PATH]` — Builds a native double-clickable macOS app / folder droplet (`~/Applications/Pictures Gallery.app`) that starts `gallery_server.py` if needed and opens `http://127.0.0.1:8765` (dragging any folder onto the app switches the server to that folder).
 - `gallery_server.py` — Local dark masonry browser at `http://127.0.0.1:8765`:
   - Full-text & CLIP visual search, tag chips, folder/subfolder filter, infinite scroll, lightbox with cached-thumb fallback, Reveal in Finder, and live refiling.
   - **Brainstorm** (`b`): seeded deterministic shuffle across the active filter/scope with infinite scroll.
