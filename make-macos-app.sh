@@ -111,8 +111,33 @@ end quit
 EOF
 
 osacompile -s -o "$APP_OUT" "$TMP_SCPT"
+
+# Install custom app icon if available (assets/app-icon.png or $PICTURES_ICON)
+ICON_SRC="${PICTURES_ICON:-${SCRIPT_DIR}/assets/app-icon.png}"
+if [[ -f "$ICON_SRC" ]]; then
+    ICON_TMP="$(mktemp -d /tmp/pictures_iconset.XXXXXX)"
+    ICONSET="${ICON_TMP}/droplet.iconset"
+    mkdir -p "$ICONSET"
+    for spec in "16:icon_16x16.png" "32:icon_16x16@2x.png" "32:icon_32x32.png" "64:icon_32x32@2x.png" \
+                "128:icon_128x128.png" "256:icon_128x128@2x.png" "256:icon_256x256.png" "512:icon_256x256@2x.png" \
+                "512:icon_512x512.png"; do
+        sz="${spec%%:*}"
+        nm="${spec#*:}"
+        /usr/bin/sips -z "$sz" "$sz" "$ICON_SRC" --out "${ICONSET}/${nm}" >/dev/null 2>&1
+    done
+    /usr/bin/iconutil -c icns "$ICONSET" -o "${APP_OUT}/Contents/Resources/droplet.icns"
+    rm -rf "$ICON_TMP"
+    rm -f "${APP_OUT}/Contents/Resources/Assets.car"
+    /usr/bin/plutil -remove CFBundleIconName "${APP_OUT}/Contents/Info.plist" 2>/dev/null || true
+    /usr/bin/codesign --force --deep --sign - "$APP_OUT" >/dev/null 2>&1 || true
+fi
+
+touch "$APP_OUT"
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_OUT" >/dev/null 2>&1 || true
+
 echo "Built (stay-open): $APP_OUT"
 echo "  Default library: $DEFAULT_ROOT"
 echo "  Python:          $PYTHON_BIN"
 echo "  Server script:   $SERVER_SCRIPT"
+echo "  Icon:            $([[ -f "$ICON_SRC" ]] && echo "$ICON_SRC" || echo "(default)")"
 echo "  URL:             http://127.0.0.1:${PORT}"

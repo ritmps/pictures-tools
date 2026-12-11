@@ -1680,6 +1680,7 @@ HTML = """<!doctype html>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>Pictures — Visual Reference</title>
+<link rel="icon" type="image/png" href="/favicon.png" />
 <style>
   :root { --bg:#111317; --card:#1a1d24; --border:#2a2f3a; --text:#e8ecf1; --muted:#8f99a8; --accent:#6ca8ff; }
   * { box-sizing: border-box; }
@@ -3034,8 +3035,16 @@ loadImages(true);
 async def index(request: Request):
     return HTMLResponse(HTML)
 
+async def serve_favicon(request: Request):
+    icon_p = TOOLS_DIR / "assets" / "app-icon.png"
+    if icon_p.is_file():
+        return FileResponse(icon_p, media_type="image/png", headers={"Cache-Control": "public, max-age=86400"})
+    raise HTTPException(404)
+
 app = Starlette(routes=[
     Route("/", index),
+    Route("/favicon.png", serve_favicon),
+    Route("/favicon.ico", serve_favicon),
     Route("/api/stats", api_stats),
     Route("/api/images", api_images),
     Route("/api/similar", api_similar),
