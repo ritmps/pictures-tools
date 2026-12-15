@@ -11,6 +11,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -28,6 +29,7 @@ os.environ["PATH"] = ":".join([b for b in _extra_bins if os.path.isdir(b) and b 
 
 import numpy as np
 from PIL import Image, ImageOps, ImageStat
+Image.MAX_IMAGE_PIXELS = 500_000_000
 import pillow_heif
 from starlette.applications import Starlette
 from starlette.exceptions import HTTPException
@@ -53,6 +55,7 @@ THUMBS_DIR = cfg.thumbs_dir
 DB_PATH = cfg.db_path
 EMB_PATH = cfg.emb_path
 CENTROID_PATH = cfg.centroid_path
+PERC_PATH = CACHE_DIR / "perceptual.npz"
 DUP_PATH = cfg.dup_path
 DUP_LOG = LOG_DIR / "dedup_resolved.jsonl"
 TRAJ_DIR = LOG_DIR / "trajectories"
@@ -81,6 +84,62 @@ def get_embeddings():
         "path_to_idx": {p: i for i, p in enumerate(paths)},
     })
     return _EMB_CACHE
+
+_PERC_CACHE = {"mtime": 0.0, "paths": None, "pal_lab": None, "pal_w": None, "path_to_idx": None}
+_TYP_CACHE = {"mtime": 0.0, "scores": None}
+
+def get_perceptual():
+    if not PERC_PATH.exists():
+        return None
+    cur_mtime = PERC_PATH.stat().st_mtime
+    if _PERC_CACHE["pal_lab"] is not None and _PERC_CACHE["mtime"] == cur_mtime:
+        return _PERC_CACHE
+    d = np.load(PERC_PATH, allow_pickle=True)
+    paths = [str(p) for p in d["rel_paths"]]
+    _PERC_CACHE.update({
+        "mtime": cur_mtime,
+        "paths": paths,
+        "pal_lab": d["pal_lab"].astype(np.float32),
+        "pal_w": d["pal_w"].astype(np.float32),
+        "path_to_idx": {p: i for i, p in enumerate(paths)},
+    })
+    return _PERC_CACHE
+
+def _hex_to_oklab(hex_str: str) -> np.ndarray | None:
+    s = hex_str.strip().lstrip("#")
+    if len(s) != 6:
+        return None
+    try:
+        r, g, b = int(s[0:2], 16) / 255.0, int(s[2:4], 16) / 255.0, int(s[4:6], 16) / 255.0
+    except ValueError:
+        return None
+    def _lin(c): return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+    rl, gl, bl = _lin(r), _lin(g), _lin(b)
+    l_ = max(0.0, 0.4122214708 * rl + 0.5363325363 * gl + 0.0514459929 * bl) ** (1.0 / 3.0)
+    m_ = max(0.0, 0.2119034982 * rl + 0.6806995451 * gl + 0.1073969566 * bl) ** (1.0 / 3.0)
+    s_ = max(0.0, 0.0883024619 * rl + 0.2817188376 * gl + 0.6299787005 * bl) ** (1.0 / 3.0)
+    L = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_
+    a = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_
+    b_ = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+    return np.array([L, a, b_], dtype=np.float32)
+
+def get_typicality_map() -> dict[str, float]:
+    """Cosine similarity of each embedded image to its own folder centroid (prototypicality)."""
+    if not EMB_PATH.exists() or not CENTROID_PATH.exists():
+        return {}
+    cur_mtime = max(EMB_PATH.stat().st_mtime, CENTROID_PATH.stat().st_mtime)
+    if _TYP_CACHE["scores"] is not None and _TYP_CACHE["mtime"] == cur_mtime:
+        return _TYP_CACHE["scores"]
+    emb = get_embeddings()
+    cd = np.load(CENTROID_PATH, allow_pickle=True)
+    cent_map = {str(f): v.astype(np.float32) for f, v in zip(cd["folders"], cd["centroids"])}
+    scores: dict[str, float] = {}
+    for rp, f, v in zip(emb["paths"], emb["folders"], emb["vecs"]):
+        cv = cent_map.get(f)
+        if cv is not None:
+            scores[rp] = float(np.dot(v, cv))
+    _TYP_CACHE.update({"mtime": cur_mtime, "scores": scores})
+    return scores
 
 _CLIP_STATE = {
     "loaded": False, "model": None, "preprocess": None, "tokenizer": None, "device": "cpu",
@@ -163,6 +222,31 @@ async def api_stats(request: Request):
             k = k.strip()
             if k:
                 kw_counter[k] += 1
+
+    # Stateless tool health check (zero persistent dirty flags)
+    emb_missing = 0
+    emb_stale = 0
+    if EMB_PATH.exists():
+        try:
+            emb_map = get_embeddings()["path_to_idx"]
+            db_thumbs = {r[0]: r[1] for r in conn.execute("SELECT rel_path, thumb_name FROM images")}
+            for rp, tn in db_thumbs.items():
+                if rp not in emb_map and tn and (THUMBS_DIR / tn).exists():
+                    emb_missing += 1
+            for rp in emb_map:
+                if rp not in db_thumbs:
+                    emb_stale += 1
+        except Exception:
+            pass
+    else:
+        emb_missing = total
+
+    dedup_stale = False
+    if not DUP_PATH.exists():
+        dedup_stale = total > 0
+    elif DB_PATH.exists() and DB_PATH.stat().st_mtime > DUP_PATH.stat().st_mtime + 2.0:
+        dedup_stale = True
+
     conn.close()
     return JSONResponse({
         "total": total,
@@ -170,6 +254,12 @@ async def api_stats(request: Request):
         "folders": folders,
         "folder_tree": get_folder_tree(),
         "top_tags": [{"tag": t, "count": c} for t, c in kw_counter.most_common(400) if c >= 2],
+        "tool_health": {
+            "emb_missing": emb_missing,
+            "emb_stale": emb_stale,
+            "dedup_stale": dedup_stale,
+            "untagged": max(0, total - tagged),
+        },
     })
 
 async def api_images(request: Request):
@@ -181,6 +271,14 @@ async def api_images(request: Request):
     tag = qp.get("tag", "")
     similar_to = qp.get("similar_to", "").strip()
     sort_mode = qp.get("sort", "").strip()
+    color_hex = qp.get("color", "").strip()
+    try:
+        color_tol = max(0.04, min(0.45, float(qp.get("color_tol", "0.16") or 0.16)))
+    except ValueError:
+        color_tol = 0.16
+    chroma_mode = qp.get("chroma", "").strip()
+    lightness_mode = qp.get("lightness", "").strip()
+    aspect_mode = qp.get("aspect", "").strip()
     try:
         min_sim = max(0.0, min(0.99, float(qp.get("min_sim", "0") or 0)))
     except ValueError:
@@ -192,6 +290,99 @@ async def api_images(request: Request):
     except ValueError:
         seed = 0
     conn = get_db()
+    has_perc = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='perceptual'").fetchone() is not None
+
+    # Precompute vectorized OKLab color distance map if a target color is active
+    color_dist_map: dict[str, float] | None = None
+    if color_hex:
+        target_lab = _hex_to_oklab(color_hex)
+        perc = get_perceptual()
+        if target_lab is not None and perc is not None:
+            diffs = np.linalg.norm(perc["pal_lab"] - target_lab[None, None, :], axis=2)  # [N, 3]
+            diffs = np.where(perc["pal_w"] >= 0.06, diffs, 9.0)
+            min_d = diffs.min(axis=1)
+            ok_idx = np.where(min_d <= color_tol)[0]
+            color_dist_map = {perc["paths"][int(i)]: float(min_d[int(i)]) for i in ok_idx}
+
+    def perceptual_matches(item: dict) -> bool:
+        if color_dist_map is not None and item["rel_path"] not in color_dist_map:
+            return False
+        if chroma_mode == "mono" and item.get("is_mono") != 1:
+            return False
+        if chroma_mode == "color" and item.get("is_mono") == 1:
+            return False
+        if chroma_mode == "vivid" and (item.get("mean_C") or 0.0) < 0.08:
+            return False
+        if lightness_mode == "dark" and (item.get("mean_L") or 0.5) > 0.36:
+            return False
+        if lightness_mode == "mid" and not (0.36 < (item.get("mean_L") or 0.5) < 0.68):
+            return False
+        if lightness_mode == "light" and (item.get("mean_L") or 0.5) < 0.68:
+            return False
+        if aspect_mode:
+            asp = item.get("aspect") or ((item.get("width") or 1) / max(1, (item.get("height") or 1)))
+            if aspect_mode == "landscape" and asp < 1.15:
+                return False
+            if aspect_mode == "portrait" and asp > 0.87:
+                return False
+            if aspect_mode == "square" and not (0.87 <= asp <= 1.15):
+                return False
+        return True
+
+    def apply_python_sort(items_list: list[dict]):
+        if seed > 0 and sort_mode == "stratified":
+            import random
+            rng = random.Random(seed)
+            by_f: dict[str, list[dict]] = collections.defaultdict(list)
+            for it in items_list:
+                by_f[it["folder"]].append(it)
+            f_keys = list(by_f.keys())
+            rng.shuffle(f_keys)
+            for fk in f_keys:
+                rng.shuffle(by_f[fk])
+            out = []
+            while f_keys:
+                nxt = []
+                for fk in f_keys:
+                    if by_f[fk]:
+                        out.append(by_f[fk].pop())
+                    if by_f[fk]:
+                        nxt.append(fk)
+                f_keys = nxt
+            items_list[:] = out
+        elif seed > 0:
+            import random
+            random.Random(seed).shuffle(items_list)
+        elif sort_mode == "recent":
+            items_list.sort(key=lambda x: -(x.get("mtime") or 0))
+        elif sort_mode == "dark":
+            items_list.sort(key=lambda x: x.get("mean_L") if x.get("mean_L") is not None else 0.5)
+        elif sort_mode == "light":
+            items_list.sort(key=lambda x: -(x.get("mean_L") if x.get("mean_L") is not None else 0.5))
+        elif sort_mode == "vivid":
+            items_list.sort(key=lambda x: -(x.get("mean_C") if x.get("mean_C") is not None else 0.0))
+        elif sort_mode == "minimal":
+            items_list.sort(key=lambda x: x.get("complexity") if x.get("complexity") is not None else 0.5)
+        elif sort_mode == "dense":
+            items_list.sort(key=lambda x: -(x.get("complexity") if x.get("complexity") is not None else 0.0))
+        elif sort_mode in ("typical", "outlier"):
+            tmap = get_typicality_map()
+            if sort_mode == "typical":
+                items_list.sort(key=lambda x: -tmap.get(x["rel_path"], -1.0))
+            else:
+                items_list.sort(key=lambda x: tmap.get(x["rel_path"], 2.0))
+        elif color_dist_map is not None:
+            items_list.sort(key=lambda x: color_dist_map.get(x["rel_path"], 9.0))
+
+    select_cols = (
+        """i.rel_path, i.folder, i.filename, i.width, i.height, i.mtime, i.artist, i.title,
+           i.description, i.medium, i.era, i.keywords, i.thumb_name,
+           p.mean_L, p.contrast, p.mean_C, p.is_mono, p.complexity, p.aspect, p.dom_hex, p.palette_json"""
+        if has_perc else
+        """i.rel_path, i.folder, i.filename, i.width, i.height, i.mtime, i.artist, i.title,
+           i.description, i.medium, i.era, i.keywords, i.thumb_name"""
+    )
+    from_sql = "images i LEFT JOIN perceptual p ON p.rel_path = i.rel_path" if has_perc else "images i"
 
     def folder_matches(item_folder: str) -> bool:
         f = folder.strip()
@@ -304,8 +495,8 @@ async def api_images(request: Request):
 
         placeholders = ",".join("?" * len(ranked_paths))
         rows = conn.execute(
-            f"""SELECT rel_path, folder, filename, width, height, mtime, artist, title, description, medium, era, keywords, thumb_name
-                FROM images WHERE rel_path IN ({placeholders})""",
+            f"""SELECT {select_cols}
+                FROM {from_sql} WHERE i.rel_path IN ({placeholders})""",
             ranked_paths,
         ).fetchall()
         conn.close()
@@ -319,13 +510,12 @@ async def api_images(request: Request):
                 continue
             if tag.strip() and tag.strip().lower() not in (item["keywords"] or "").lower():
                 continue
+            if not perceptual_matches(item):
+                continue
             item["sim"] = sim_map.get(rp)
             filtered.append(item)
-        if seed > 0:
-            import random
-            random.Random(seed).shuffle(filtered)
-        elif sort_mode == "recent":
-            filtered.sort(key=lambda x: -(x.get("mtime") or 0))
+        if seed > 0 or sort_mode:
+            apply_python_sort(filtered)
         return JSONResponse({"total": len(filtered), "items": filtered[offset : offset + limit]})
 
     # Visual semantic search via CLIP text-to-image cosine similarity
@@ -345,8 +535,8 @@ async def api_images(request: Request):
             return JSONResponse({"total": 0, "items": []})
         placeholders = ",".join("?" * len(ranked_paths))
         rows = conn.execute(
-            f"""SELECT rel_path, folder, filename, width, height, mtime, artist, title, description, medium, era, keywords, thumb_name
-                FROM images WHERE rel_path IN ({placeholders})""",
+            f"""SELECT {select_cols}
+                FROM {from_sql} WHERE i.rel_path IN ({placeholders})""",
             ranked_paths,
         ).fetchall()
         conn.close()
@@ -360,12 +550,11 @@ async def api_images(request: Request):
                 continue
             if tag.strip() and tag.strip().lower() not in (item["keywords"] or "").lower():
                 continue
+            if not perceptual_matches(item):
+                continue
             filtered.append(item)
-        if seed > 0:
-            import random
-            random.Random(seed).shuffle(filtered)
-        elif sort_mode == "recent":
-            filtered.sort(key=lambda x: -(x.get("mtime") or 0))
+        if seed > 0 or sort_mode:
+            apply_python_sort(filtered)
         return JSONResponse({"total": len(filtered), "items": filtered[offset : offset + limit]})
 
     where = []
@@ -374,34 +563,81 @@ async def api_images(request: Request):
     if q.strip():
         tokens = [t.replace('"', "") for t in q.strip().split() if t.strip()]
         fts_q = " AND ".join(f'"{t}"*' for t in tokens)
-        where.append("rowid IN (SELECT rowid FROM images_fts WHERE images_fts MATCH ?)")
+        where.append("i.rowid IN (SELECT rowid FROM images_fts WHERE images_fts MATCH ?)")
         params.append(fts_q)
     if folder.strip():
         f = folder.strip()
         if include_subs:
-            where.append("(folder = ? OR folder LIKE ?)")
+            where.append("(i.folder = ? OR i.folder LIKE ?)")
             params.extend([f, f + "/%"])
         else:
-            where.append("folder = ?")
+            where.append("i.folder = ?")
             params.append(f)
     if tag.strip():
-        where.append("LOWER(keywords) LIKE ?")
+        where.append("LOWER(i.keywords) LIKE ?")
         params.append(f"%{tag.strip().lower()}%")
+    if has_perc:
+        if chroma_mode == "mono":
+            where.append("p.is_mono = 1")
+        elif chroma_mode == "color":
+            where.append("p.is_mono = 0")
+        elif chroma_mode == "vivid":
+            where.append("p.mean_C >= 0.08")
+        if lightness_mode == "dark":
+            where.append("p.mean_L <= 0.36")
+        elif lightness_mode == "mid":
+            where.append("p.mean_L > 0.36 AND p.mean_L < 0.68")
+        elif lightness_mode == "light":
+            where.append("p.mean_L >= 0.68")
+        if aspect_mode == "landscape":
+            where.append("p.aspect >= 1.15")
+        elif aspect_mode == "portrait":
+            where.append("p.aspect <= 0.87")
+        elif aspect_mode == "square":
+            where.append("p.aspect >= 0.87 AND p.aspect <= 1.15")
 
     where_sql = ("WHERE " + " AND ".join(where)) if where else ""
-    total = conn.execute(f"SELECT COUNT(*) FROM images {where_sql}", params).fetchone()[0]
+
+    # Use Python-side ranking when OKLab color match, CLIP typicality, or stratified shuffle is active
+    if color_dist_map is not None or sort_mode in ("typical", "outlier", "stratified"):
+        rows = conn.execute(f"SELECT {select_cols} FROM {from_sql} {where_sql}", params).fetchall()
+        conn.close()
+        items_list = [dict(r) for r in rows]
+        if color_dist_map is not None:
+            items_list = [it for it in items_list if it["rel_path"] in color_dist_map]
+            for it in items_list:
+                it["color_d"] = round(color_dist_map[it["rel_path"]], 3)
+        apply_python_sort(items_list)
+        return JSONResponse({"total": len(items_list), "items": items_list[offset : offset + limit]})
+
+    total = conn.execute(f"SELECT COUNT(*) FROM {from_sql} {where_sql}", params).fetchone()[0]
     if seed > 0:
-        order_sql = "ORDER BY ((((rowid * 2654435761 + ?) & 2147483647) * 2246822519) & 2147483647)"
+        order_sql = "ORDER BY ((((i.rowid * 2654435761 + ?) & 2147483647) * 2246822519) & 2147483647)"
         query_params = params + [seed, limit, offset]
     elif sort_mode == "recent":
-        order_sql = "ORDER BY mtime DESC, rel_path"
+        order_sql = "ORDER BY i.mtime DESC, i.rel_path"
+        query_params = params + [limit, offset]
+    elif sort_mode == "dark" and has_perc:
+        order_sql = "ORDER BY p.mean_L ASC NULLS LAST, i.rel_path"
+        query_params = params + [limit, offset]
+    elif sort_mode == "light" and has_perc:
+        order_sql = "ORDER BY p.mean_L DESC NULLS LAST, i.rel_path"
+        query_params = params + [limit, offset]
+    elif sort_mode == "vivid" and has_perc:
+        order_sql = "ORDER BY p.mean_C DESC NULLS LAST, i.rel_path"
+        query_params = params + [limit, offset]
+    elif sort_mode == "minimal" and has_perc:
+        order_sql = "ORDER BY p.complexity ASC NULLS LAST, i.rel_path"
+        query_params = params + [limit, offset]
+    elif sort_mode == "dense" and has_perc:
+        order_sql = "ORDER BY p.complexity DESC NULLS LAST, i.rel_path"
         query_params = params + [limit, offset]
     else:
-        order_sql = "ORDER BY (keywords != '') DESC, folder, filename"
+        order_sql = "ORDER BY (i.keywords != '') DESC, i.folder, i.filename"
         query_params = params + [limit, offset]
     rows = conn.execute(
-        f"""SELECT rel_path, folder, filename, width, height, mtime, artist, title, description, medium, era, keywords, thumb_name
-            FROM images {where_sql}
+        f"""SELECT {select_cols}
+            FROM {from_sql} {where_sql}
             {order_sql}
             LIMIT ? OFFSET ?""",
         query_params,
@@ -522,11 +758,9 @@ async def api_reveal(request: Request):
         subprocess.Popen(["open", "-a", "Finder"])
     return JSONResponse({"ok": True, "revealed": str(target.relative_to(ROOT)), "fallback_parent": target != p})
 
-async def api_copy_image(request: Request):
-    """Copy full-res image (or cached thumb fallback) to the macOS clipboard as PNG for ⌘V pasting."""
-    body = await request.json()
-    rel_path = body.get("rel_path", "")
-    thumb_name = body.get("thumb_name", "")
+def _render_clipboard_png_bytes(rel_path: str, thumb_name: str) -> tuple[bytes, bool]:
+    """Render full-res image (or cached thumb fallback) as EXIF-transposed <=2048px PNG bytes."""
+    import io
     p = (ROOT / rel_path).resolve()
     src = None
     used_thumb = False
@@ -551,12 +785,39 @@ async def api_copy_image(request: Request):
     if src is None:
         raise HTTPException(404, "Image not available locally or in thumbnail cache")
 
-    tmp_png = Path("/tmp/pictures_gallery_clipboard.png")
+    buf = io.BytesIO()
     with Image.open(src) as im:
         im = ImageOps.exif_transpose(im)
         rgb = to_display_rgb(im)
         rgb.thumbnail((2048, 2048), Image.Resampling.LANCZOS)
-        rgb.save(tmp_png, "PNG")
+        rgb.save(buf, "PNG")
+    return buf.getvalue(), used_thumb
+
+async def api_image_png(request: Request):
+    """Stream EXIF-transposed PNG bytes directly to the client browser (for ClipboardItem / Web Share)."""
+    rel_path = request.query_params.get("rel_path", "")
+    thumb_name = request.query_params.get("thumb_name", "")
+    png_bytes, used_thumb = _render_clipboard_png_bytes(rel_path, thumb_name)
+    fname = (Path(rel_path).stem if rel_path else "image") + ".png"
+    return Response(
+        content=png_bytes,
+        media_type="image/png",
+        headers={
+            "X-Used-Thumb": "1" if used_thumb else "0",
+            "Content-Disposition": f'inline; filename="{fname}"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+async def api_copy_image(request: Request):
+    """Copy full-res image (or cached thumb fallback) to the macOS clipboard as PNG for ⌘V pasting."""
+    body = await request.json()
+    rel_path = body.get("rel_path", "")
+    thumb_name = body.get("thumb_name", "")
+    png_bytes, used_thumb = _render_clipboard_png_bytes(rel_path, thumb_name)
+
+    tmp_png = Path("/tmp/pictures_gallery_clipboard.png")
+    tmp_png.write_bytes(png_bytes)
 
     if sys.platform == "darwin":
         subprocess.run(
@@ -573,19 +834,31 @@ async def api_inbox(request: Request):
     import torch
     limit = max(1, min(40, int(request.query_params.get("limit", "12"))))
     offset = max(0, int(request.query_params.get("offset", "0")))
+    try:
+        seed = max(0, int(request.query_params.get("seed", "0") or 0))
+    except ValueError:
+        seed = 0
 
     if not INBOX_DIR.exists():
         return JSONResponse({"total": 0, "items": [], "all_folders": []})
 
     all_files = []
+    non_image_counts: collections.Counter[str] = collections.Counter()
+    inbox_exts = IMAGE_EXTS | {".jpeg", ".jpe", ".tiff"}
     for dp, dns, fns in os.walk(INBOX_DIR):
-        dns[:] = sorted(d for d in dns if not d.startswith(".") and d != "_Trash")
+        dns[:] = sorted(d for d in dns if not d.startswith(".") and d not in ("_Trash", "_Duplicates", "_Broken"))
         for fn in sorted(fns):
             if fn.startswith("."):
                 continue
             fp = Path(dp) / fn
-            if fp.suffix.lower() in IMAGE_EXTS:
+            ext = fp.suffix.lower()
+            if ext in inbox_exts:
                 all_files.append(fp)
+            else:
+                non_image_counts[ext or "(no ext)"] += 1
+
+    if seed:
+        all_files.sort(key=lambda fp: hashlib.blake2b(f"{seed}:{fp.relative_to(ROOT)}".encode("utf-8"), digest_size=8).digest())
 
     total = len(all_files)
     batch = all_files[offset : offset + limit]
@@ -603,6 +876,10 @@ async def api_inbox(request: Request):
     conn.close()
     folder_tree = get_folder_tree()
 
+    folder_to_indices: dict[str, list[int]] = collections.defaultdict(list)
+    for idx, f_name in enumerate(clip["folders"]):
+        folder_to_indices[f_name].append(idx)
+
     items = []
     for fp in batch:
         rel = str(fp.relative_to(ROOT))
@@ -616,7 +893,7 @@ async def api_inbox(request: Request):
                 feat = feat / feat.norm(dim=-1, keepdim=True)
                 vec = feat.cpu().numpy()[0].astype(np.float32)
         except Exception as e:
-            items.append({"rel_path": rel, "filename": fp.name, "error": str(e), "suggestions": [], "neighbors": []})
+            items.append({"rel_path": rel, "filename": fp.name, "error": str(e), "suggestions": []})
             continue
 
         c_sims = clip["cent_vecs"] @ vec
@@ -627,33 +904,73 @@ async def api_inbox(request: Request):
             knn_scores[clip["folders"][idx]] += max(0.0, float(i_sims[idx])) / 15.0
 
         combined = []
+        score_by_folder = {}
         for f_name, cs in zip(clip["cent_folders"], c_sims):
             if f_name.endswith("/_Misc") or f_name.startswith("_Inbox"):
                 continue
             score = 0.6 * float(cs) + 0.4 * knn_scores.get(f_name, 0.0)
-            combined.append({"folder": f_name, "score": round(score, 3)})
+            score_by_folder[f_name] = score
+            combined.append({"folder": f_name, "score": round(score, 3), "via": ""})
         combined.sort(key=lambda x: -x["score"])
+        top_sugs = combined[:4]
 
-        neighbors = []
-        for idx in top_k_idx[:4]:
-            np_rel = clip["paths"][idx]
-            neighbors.append({
-                "rel_path": np_rel,
-                "folder": clip["folders"][idx],
-                "thumb_name": thumb_lookup.get(np_rel, ""),
-                "sim": round(float(i_sims[idx]), 3),
-            })
+        # If the #1 global visual match lives in a valid folder not in top 4, promote it into slot 4
+        if len(top_k_idx) > 0:
+            best_idx = int(top_k_idx[0])
+            best_folder = clip["folders"][best_idx]
+            if (
+                best_folder
+                and not best_folder.endswith("/_Misc")
+                and not best_folder.startswith("_Inbox")
+                and all(s["folder"] != best_folder for s in top_sugs)
+            ):
+                promoted = {
+                    "folder": best_folder,
+                    "score": round(score_by_folder.get(best_folder, float(i_sims[best_idx])), 3),
+                    "via": "closest match",
+                }
+                if len(top_sugs) >= 4:
+                    top_sugs[3] = promoted
+                else:
+                    top_sugs.append(promoted)
+
+        # Attach top 2 closest visual examples FROM EACH SUGGESTED FOLDER so suggestions & visuals always align
+        for s in top_sugs:
+            f_idxs = folder_to_indices.get(s["folder"], [])
+            if f_idxs:
+                f_arr = np.array(f_idxs, dtype=np.int64)
+                f_sims = i_sims[f_arr]
+                order = np.argsort(f_sims)[-2:][::-1]
+                examples = []
+                for o in order:
+                    gi = int(f_arr[o])
+                    np_rel = clip["paths"][gi]
+                    examples.append({
+                        "rel_path": np_rel,
+                        "thumb_name": thumb_lookup.get(np_rel, ""),
+                        "sim": round(float(f_sims[o]), 3),
+                    })
+                s["examples"] = examples
+                s["best_sim"] = examples[0]["sim"] if examples else 0.0
+            else:
+                s["examples"] = []
+                s["best_sim"] = 0.0
 
         items.append({
             "rel_path": rel,
             "filename": fp.name,
             "width": w,
             "height": h,
-            "suggestions": combined[:4],
-            "neighbors": neighbors,
+            "suggestions": top_sugs,
         })
 
-    return JSONResponse({"total": total, "items": items, "folder_tree": folder_tree})
+    return JSONResponse({
+        "total": total,
+        "items": items,
+        "folder_tree": folder_tree,
+        "non_image_total": sum(non_image_counts.values()),
+        "non_image_counts": [[k, v] for k, v in non_image_counts.most_common(12)],
+    })
 
 def _sha256(p: Path) -> str:
     h = hashlib.sha256()
@@ -690,7 +1007,12 @@ def _conform_before_move(src: Path) -> Path:
             return dst_ext
     return src
 
-SKIP_LEAF_TAGS = {"_misc", "misc", "_trash", "_duplicates", "to sort", "_inbox", "_tools", "art", "world", "media", "personal", "archives"}
+SKIP_LEAF_TAGS = {
+    "_misc", "misc", "_trash", "_duplicates", "to sort", "_inbox", "_tools",
+    "_panels",
+    "art", "world", "media", "personal", "archives",
+    "animation", "comics", "graphic design", "humor", "scitech", "taxa",
+}
 
 def _sync_folder_xmp(p: Path):
     """Stamp XMP:HierarchicalSubject from folder path and merge leaf folder name into XMP:Subject/IPTC:Keywords."""
@@ -833,82 +1155,8 @@ async def api_inbox_move(request: Request):
         f.write(json.dumps({"ts": datetime.now().isoformat(), "action": "filed", "src": rel_path, "dst": dst_rel, "queued_vlm": not has_xmp}) + "\n")
     return JSONResponse({"ok": True, "dst": dst_rel, "status": "filed + indexed" + ("" if has_xmp else " + queued for VLM")})
 
-async def api_misfiled(request: Request):
-    """Find likely misfiled items across the indexed library using CLIP centroid margin."""
-    scope = request.query_params.get("scope", "catchalls")
-    limit = max(1, min(60, int(request.query_params.get("limit", "20"))))
-    offset = max(0, int(request.query_params.get("offset", "0")))
-
-    clip = get_clip()
-    vecs = clip["vecs"]
-    cent_vecs = clip["cent_vecs"]
-    cent_folders = clip["cent_folders"]
-    if len(vecs) == 0 or len(cent_vecs) == 0:
-        return JSONResponse({"total": 0, "items": [], "all_folders": []})
-
-    folder_to_idx = {f: i for i, f in enumerate(cent_folders)}
-    # Filter out catch-all folders from being *suggested* destinations
-    valid_dest_mask = np.array([not (f.endswith("/_Misc") or f.startswith("_Inbox")) for f in cent_folders], dtype=bool)
-
-    # Single matrix multiply: [N, M] cosine similarities
-    sims = vecs @ cent_vecs.T
-
-    conn = get_db()
-    thumb_lookup = dict(conn.execute("SELECT rel_path, thumb_name FROM images").fetchall())
-    conn.close()
-    folder_tree = get_folder_tree()
-
-    CATCHALL_FOLDERS = {
-        "Art/Illustration", "Art/Artists/_Misc", "Graphic Design/Posters",
-        "Comics & Humor/Cartoons/_Misc", "Media/Film/_Misc", "World/Sport/_Misc",
-        "World/Things", "World/Places",
-    }
-
-    candidates = []
-    for i, (rp, cur_folder) in enumerate(zip(clip["paths"], clip["folders"])):
-        if scope == "catchalls" and cur_folder not in CATCHALL_FOLDERS and not cur_folder.endswith("/_Misc"):
-            continue
-        elif scope == "illustration" and cur_folder != "Art/Illustration":
-            continue
-        elif scope == "misc" and not cur_folder.endswith("/_Misc"):
-            continue
-
-        row_sims = sims[i]
-        cur_idx = folder_to_idx.get(cur_folder)
-        cur_sim = float(row_sims[cur_idx]) if cur_idx is not None else 0.0
-
-        masked = np.where(valid_dest_mask, row_sims, -1.0)
-        if cur_idx is not None:
-            masked[cur_idx] = -1.0
-        top3_idx = np.argsort(masked)[-3:][::-1]
-        best_idx = int(top3_idx[0])
-        best_sim = float(masked[best_idx])
-        margin = best_sim - cur_sim
-
-        if margin > 0.03 or cur_folder.endswith("/_Misc"):
-            candidates.append((margin, i, rp, cur_folder, cur_sim, top3_idx, row_sims))
-
-    candidates.sort(key=lambda x: -x[0])
-    total = len(candidates)
-    page = candidates[offset : offset + limit]
-
-    items = []
-    for margin, _, rp, cur_folder, cur_sim, top3_idx, row_sims in page:
-        sugs = [{"folder": cent_folders[int(j)], "score": round(float(row_sims[int(j)]), 3)} for j in top3_idx]
-        items.append({
-            "rel_path": rp,
-            "filename": Path(rp).name,
-            "current_folder": cur_folder,
-            "current_score": round(cur_sim, 3),
-            "margin": round(margin, 3),
-            "thumb_name": thumb_lookup.get(rp, ""),
-            "suggestions": sugs,
-        })
-
-    return JSONResponse({"total": total, "items": items, "folder_tree": folder_tree})
-
 async def api_relocate(request: Request):
-    """Move a misfiled item between two library folders and update index.sqlite immediately."""
+    """Move an item between two library folders and update index.sqlite immediately."""
     body = await request.json()
     rel_path = body.get("rel_path", "")
     dest_folder = body.get("dest_folder", "")
@@ -939,31 +1187,326 @@ async def api_relocate(request: Request):
         f.write(json.dumps({"ts": datetime.now().isoformat(), "action": "relocate", "src": rel_path, "dst": dst_rel}) + "\n")
     return JSONResponse({"ok": True, "dst": dst_rel})
 
+async def api_item_tags(request: Request):
+    """Add or remove XMP/IPTC keywords on a single image and update index.sqlite immediately."""
+    body = await request.json()
+    rel_path = (body.get("rel_path") or "").strip()
+    add_raw = (body.get("add_tag") or "").strip()
+    remove_raw = (body.get("remove_tag") or "").strip()
+    if not rel_path or (not add_raw and not remove_raw):
+        raise HTTPException(400, "rel_path and add_tag or remove_tag required")
+
+    p = (ROOT / rel_path).resolve()
+    if not str(p).startswith(str(ROOT)) or not p.is_file():
+        raise HTTPException(404, "Image not found")
+
+    conn = get_db()
+    row = conn.execute("SELECT keywords FROM images WHERE rel_path = ?", (rel_path,)).fetchone()
+    if not row:
+        conn.close()
+        raise HTTPException(404, "Image not in index")
+    cur_kws = [k.strip().lower() for k in (row[0] or "").split(",") if k.strip()]
+
+    if add_raw:
+        for tok in add_raw.split(","):
+            t = tok.strip().lower()
+            if t and t not in cur_kws:
+                cur_kws.append(t)
+    if remove_raw:
+        rem = remove_raw.strip().lower()
+        cur_kws = [k for k in cur_kws if k != rem]
+
+    cmd = ["exiftool", "-q", "-overwrite_original", "-XMP:Subject=", "-IPTC:Keywords="]
+    for kw in cur_kws:
+        cmd.extend([f"-XMP:Subject+={kw}", f"-IPTC:Keywords+={kw}"])
+    cmd.append(str(p))
+    subprocess.run(cmd, capture_output=True)
+
+    kw_str = ", ".join(cur_kws)
+    conn.execute("UPDATE images SET keywords = ? WHERE rel_path = ?", (kw_str, rel_path))
+    conn.commit()
+    conn.close()
+    return JSONResponse({"ok": True, "keywords": kw_str})
+
+async def api_item_meta(request: Request):
+    """Update Title, Artist, and Description in XMP/IPTC and index.sqlite immediately."""
+    body = await request.json()
+    rel_path = (body.get("rel_path") or "").strip()
+    if not rel_path:
+        raise HTTPException(400, "rel_path required")
+    p = (ROOT / rel_path).resolve()
+    if not str(p).startswith(str(ROOT)) or not p.is_file():
+        raise HTTPException(404, "Image not found")
+
+    title = str(body.get("title") or "").strip()
+    artist = str(body.get("artist") or "").strip()
+    desc = str(body.get("description") or "").strip()
+
+    cmd = [
+        "exiftool", "-q", "-overwrite_original",
+        f"-XMP:Title={title}",
+        f"-XMP:Creator={artist}",
+        f"-IPTC:By-line={artist}",
+        f"-XMP:Description={desc}",
+        f"-IPTC:Caption-Abstract={desc}",
+        str(p),
+    ]
+    subprocess.run(cmd, capture_output=True)
+
+    conn = get_db()
+    conn.execute(
+        "UPDATE images SET title = ?, artist = ?, description = ? WHERE rel_path = ?",
+        (title, artist, desc, rel_path),
+    )
+    conn.commit()
+    conn.close()
+    return JSONResponse({"ok": True, "title": title, "artist": artist, "description": desc})
+
+async def api_batch_tags(request: Request):
+    """Add comma-separated XMP/IPTC tags to multiple images in one batch."""
+    body = await request.json()
+    paths = [p for p in (body.get("rel_paths") or []) if isinstance(p, str) and p]
+    add_raw = (body.get("add_tag") or "").strip()
+    if not paths or not add_raw:
+        raise HTTPException(400, "rel_paths and add_tag required")
+    new_tags = list(dict.fromkeys(t.strip().lower() for t in add_raw.split(",") if t.strip()))
+    if not new_tags:
+        raise HTTPException(400, "No valid tags provided")
+
+    disk_paths = []
+    valid_rels = []
+    for rp in paths:
+        p = (ROOT / rp).resolve()
+        if str(p).startswith(str(ROOT)) and p.is_file():
+            disk_paths.append(str(p))
+            valid_rels.append(rp)
+    if not disk_paths:
+        raise HTTPException(404, "No valid local files found")
+
+    cmd = ["exiftool", "-q", "-overwrite_original"]
+    for t in new_tags:
+        cmd.extend([f"-XMP:Subject-={t}", f"-XMP:Subject+={t}", f"-IPTC:Keywords-={t}", f"-IPTC:Keywords+={t}"])
+    cmd.extend(disk_paths)
+    subprocess.run(cmd, capture_output=True)
+
+    conn = get_db()
+    updated = 0
+    for rp in valid_rels:
+        row = conn.execute("SELECT keywords FROM images WHERE rel_path = ?", (rp,)).fetchone()
+        if not row:
+            continue
+        cur = [k.strip().lower() for k in (row[0] or "").split(",") if k.strip()]
+        for t in new_tags:
+            if t not in cur:
+                cur.append(t)
+        conn.execute("UPDATE images SET keywords = ? WHERE rel_path = ?", (", ".join(cur), rp))
+        updated += 1
+    conn.commit()
+    conn.close()
+    return JSONResponse({"ok": True, "updated": updated, "tags": new_tags})
+
+async def api_batch_relocate(request: Request):
+    """Move multiple images to a destination folder and update XMP + SQLite + perceptual."""
+    body = await request.json()
+    paths = [p for p in (body.get("rel_paths") or []) if isinstance(p, str) and p]
+    dest_folder = (body.get("dest_folder") or "").strip()
+    if not paths or not dest_folder:
+        raise HTTPException(400, "rel_paths and dest_folder required")
+    dst_dir = (ROOT / dest_folder).resolve()
+    if not str(dst_dir).startswith(str(ROOT)):
+        raise HTTPException(400, "Invalid destination folder")
+    dst_dir.mkdir(parents=True, exist_ok=True)
+
+    moved = []
+    conn = get_db()
+    has_perc = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='perceptual'").fetchone() is not None
+    with INBOX_LOG.open("a", encoding="utf-8") as lf:
+        for rp in paths:
+            src = (ROOT / rp).resolve()
+            if not str(src).startswith(str(ROOT)) or not src.is_file():
+                continue
+            dst = dst_dir / src.name
+            if dst.resolve() == src.resolve():
+                continue
+            if dst.exists():
+                n = 2
+                while (dst_dir / f"{src.stem}-{n}{src.suffix}").exists():
+                    n += 1
+                dst = dst_dir / f"{src.stem}-{n}{src.suffix}"
+            shutil.move(str(src), str(dst))
+            dst_rel = str(dst.relative_to(ROOT))
+            _sync_folder_xmp(dst)
+            _index_single_file(dst, old_rel=rp)
+            if has_perc:
+                conn.execute("UPDATE perceptual SET rel_path = ? WHERE rel_path = ?", (dst_rel, rp))
+            lf.write(json.dumps({"ts": datetime.now().isoformat(), "action": "batch_relocate", "src": rp, "dst": dst_rel}) + "\n")
+            moved.append({"src": rp, "dst": dst_rel})
+    conn.commit()
+    conn.close()
+    return JSONResponse({"ok": True, "moved": len(moved), "items": moved})
+
+async def api_item_rename(request: Request):
+    """Manually rename an image file (preserving extension) and update SQLite + perceptual tables."""
+    body = await request.json()
+    rel_path = (body.get("rel_path") or "").strip()
+    new_stem = (body.get("new_stem") or "").strip()
+    if not rel_path or not new_stem:
+        raise HTTPException(400, "rel_path and new_stem required")
+
+    # Sanitize path separators
+    new_stem = re.sub(r"[/\\:\x00]+", "-", new_stem).strip(" .")
+    if not new_stem:
+        raise HTTPException(400, "Invalid filename")
+
+    src = (ROOT / rel_path).resolve()
+    if not str(src).startswith(str(ROOT)) or not src.is_file():
+        raise HTTPException(404, "Image not found")
+
+    ext = src.suffix.lower()
+    # Strip extension if user typed it
+    if new_stem.lower().endswith(ext):
+        new_stem = new_stem[: -len(ext)].strip(" .")
+    dst = src.with_name(f"{new_stem}{ext}")
+    if dst == src:
+        return JSONResponse({"ok": True, "rel_path": rel_path, "filename": src.name})
+    if dst.exists() and dst.resolve() != src.resolve():
+        n = 2
+        while src.with_name(f"{new_stem}-{n}{ext}").exists():
+            n += 1
+        dst = src.with_name(f"{new_stem}-{n}{ext}")
+
+    # Handle case-only rename on case-insensitive APFS
+    if dst.name.lower() == src.name.lower():
+        tmp = src.with_name(f".{src.name}.tmp_case")
+        os.rename(src, tmp)
+        os.rename(tmp, dst)
+    else:
+        os.rename(src, dst)
+
+    new_rel = str(dst.relative_to(ROOT))
+    _index_single_file(dst, old_rel=rel_path)
+    conn = get_db()
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='perceptual'").fetchone():
+        conn.execute("UPDATE perceptual SET rel_path = ? WHERE rel_path = ?", (new_rel, rel_path))
+        conn.commit()
+    conn.close()
+    return JSONResponse({"ok": True, "rel_path": new_rel, "filename": dst.name})
+
+async def api_item_retag(request: Request):
+    """Run local Apple Silicon MLX VLM tagger on a single image in a short-lived subprocess."""
+    body = await request.json()
+    rel_path = (body.get("rel_path") or "").strip()
+    hint = (body.get("hint") or "").strip()
+    if not rel_path:
+        raise HTTPException(400, "rel_path required")
+    p = (ROOT / rel_path).resolve()
+    if not str(p).startswith(str(ROOT)) or not p.is_file():
+        raise HTTPException(404, "Image not found")
+
+    cmd = [sys.executable, str(TOOLS_DIR / "retag_single.py"), rel_path]
+    if hint:
+        cmd.extend(["--hint", hint])
+    import asyncio
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        cwd=str(ROOT),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, stderr = await proc.communicate()
+    out_lines = [ln for ln in stdout.decode("utf-8", errors="replace").splitlines() if ln.strip().startswith("{")]
+    if proc.returncode != 0 or not out_lines:
+        err = (stderr.decode("utf-8", errors="replace") or stdout.decode("utf-8", errors="replace"))[-300:]
+        raise HTTPException(500, f"VLM re-tag failed: {err}")
+    return JSONResponse(json.loads(out_lines[-1]))
+
+def _ensure_dup_ignored_table(conn: sqlite3.Connection):
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS dup_ignored (
+            path_a TEXT NOT NULL,
+            path_b TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (path_a, path_b)
+        )
+    """)
+
 async def api_duplicates(request: Request):
-    """Serve visual duplicate clusters from duplicates.json (live-filtered against index.sqlite to avoid Google Drive EDEADLK)."""
+    """Serve visual duplicate clusters from duplicates.json (live-filtered against index.sqlite and dup_ignored)."""
     limit = max(1, min(50, int(request.query_params.get("limit", "20"))))
     offset = max(0, int(request.query_params.get("offset", "0")))
+    try:
+        seed = max(0, int(request.query_params.get("seed", "0") or 0))
+    except ValueError:
+        seed = 0
     if not DUP_PATH.exists():
-        return JSONResponse({"total": 0, "clusters": [], "generated_at": ""})
+        return JSONResponse({"total": 0, "clusters": [], "generated_at": "", "ignored_pairs": 0})
 
     data = json.loads(DUP_PATH.read_text(encoding="utf-8"))
     conn = get_db()
+    _ensure_dup_ignored_table(conn)
     live_paths = {r[0] for r in conn.execute("SELECT rel_path FROM images").fetchall()}
+    ignored_pairs = {(r[0], r[1]) for r in conn.execute("SELECT path_a, path_b FROM dup_ignored").fetchall()}
     conn.close()
     active = []
     for c in data.get("near_clusters", []):
         existing = [it for it in c.get("items", []) if it["rel_path"] in live_paths]
         if len(existing) >= 2:
+            # Skip cluster if every unordered pair among its live items is marked Not Duplicates
+            all_ignored = True
+            for i in range(len(existing)):
+                for j in range(i + 1, len(existing)):
+                    pa, pb = existing[i]["rel_path"], existing[j]["rel_path"]
+                    k = (pa, pb) if pa < pb else (pb, pa)
+                    if k not in ignored_pairs:
+                        all_ignored = False
+                        break
+                if not all_ignored:
+                    break
+            if all_ignored:
+                continue
             active.append({
                 "clip_sim": c.get("clip_sim", 0),
                 "phash_dist": c.get("phash_dist", 0),
                 "items": existing,
             })
+    if seed:
+        active.sort(key=lambda c: hashlib.blake2b(f"{seed}:{c['items'][0]['rel_path']}".encode("utf-8"), digest_size=8).digest())
     return JSONResponse({
         "total": len(active),
         "clusters": active[offset : offset + limit],
         "generated_at": data.get("generated_at", ""),
+        "ignored_pairs": len(ignored_pairs),
     })
+
+async def api_duplicates_ignore(request: Request):
+    """Persist all unordered pairs in a cluster into dup_ignored so they don't resurface."""
+    body = await request.json()
+    paths = [p for p in (body.get("paths") or []) if isinstance(p, str) and p]
+    if len(paths) < 2:
+        raise HTTPException(400, "at least 2 paths required")
+    now = datetime.now().isoformat()
+    conn = get_db()
+    _ensure_dup_ignored_table(conn)
+    for i in range(len(paths)):
+        for j in range(i + 1, len(paths)):
+            pa, pb = (paths[i], paths[j]) if paths[i] < paths[j] else (paths[j], paths[i])
+            conn.execute(
+                "INSERT OR REPLACE INTO dup_ignored (path_a, path_b, created_at) VALUES (?, ?, ?)",
+                (pa, pb, now),
+            )
+    conn.commit()
+    total_ignored = conn.execute("SELECT COUNT(*) FROM dup_ignored").fetchone()[0]
+    conn.close()
+    return JSONResponse({"ok": True, "ignored_pairs": total_ignored})
+
+async def api_duplicates_ignore_reset(request: Request):
+    """Clear all ignored non-duplicate pairs so they can be reviewed again."""
+    conn = get_db()
+    _ensure_dup_ignored_table(conn)
+    conn.execute("DELETE FROM dup_ignored")
+    conn.commit()
+    conn.close()
+    return JSONResponse({"ok": True, "ignored_pairs": 0})
 
 async def api_duplicates_resolve(request: Request):
     """Move selected redundant duplicate files to _Inbox/_Duplicates/ and prune from index.sqlite."""
@@ -1626,12 +2169,84 @@ async def api_tools_run(request: Request):
     elif action == "embed":
         label = "Update CLIP Embeddings"
         cmds = [(label, [py, str(TOOLS_DIR / "embed_index.py")])]
+    elif action == "perceptual":
+        label = "Update Perceptual & Color Index"
+        cmds = [(label, [py, str(TOOLS_DIR / "perceptual_index.py")])]
     elif action == "dedup":
         label = "Rescan Duplicates (pHash)"
         cmds = [(label, [py, str(TOOLS_DIR / "dedup_scan.py")])]
     elif action == "validate":
         label = "Validate & Prune Stale DB"
         cmds = [(label, None)]
+    elif action == "stamp_xmp":
+        scope = "All" if folder in ("", ".") else folder
+        label = f"Stamp Folder XMP ({scope})"
+        cmd = [py, str(TOOLS_DIR / "stamp_folder_xmp.py"), "--apply"]
+        if folder not in ("", "."):
+            cmd.extend(["--prefix", folder.rstrip("/") + "/"])
+        cmds = [(label, cmd)]
+    elif action == "repair_vlm":
+        label = "VLM Tag Untagged (Qwen2.5-VL)"
+        def _rebuild_fts():
+            c = sqlite3.connect(DB_PATH)
+            c.execute("INSERT INTO images_fts(images_fts) VALUES('rebuild')")
+            c.commit()
+            c.close()
+            _tool_log("Rebuilt SQLite FTS5 index.")
+            return 0
+        cmds = [
+            ("1/2 Run local MLX VLM tagger on untagged images", [py, str(TOOLS_DIR / "repair_untagged.py")]),
+            ("2/2 Rebuild FTS5 search index", _rebuild_fts),
+        ]
+    elif action == "rename_xmp":
+        scope = "All" if folder in ("", ".") else folder
+        label = f"Rename Generic from XMP ({scope})"
+        cmd = [py, str(TOOLS_DIR / "rename_from_xmp.py"), "--apply"]
+        if folder not in ("", "."):
+            cmd.extend(["--prefix", folder.rstrip("/") + "/"])
+        cmds = [(label, cmd)]
+    elif action == "sync_cache":
+        host = cfg.sync_host
+        label = f"Pull Cache from {host} (rsync)"
+        def _run_sync_cache(sync_host=host):
+            import socket
+            local_full = socket.gethostname().lower()
+            local_short = local_full.split(".")[0]
+            resolved_host = sync_host.split("@")[-1].lower()
+            try:
+                g = subprocess.run(["ssh", "-G", sync_host], capture_output=True, text=True, timeout=5)
+                for line in g.stdout.splitlines():
+                    if line.lower().startswith("hostname "):
+                        resolved_host = line.split(None, 1)[1].strip().lower()
+                        break
+            except Exception:
+                pass
+            if resolved_host.split(".")[0] in (local_short, local_full) or sync_host.lower() in (local_short, local_full):
+                _tool_log(f"Already running on {sync_host} ({local_full}) — nothing to pull.")
+                return 0
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            cmd = [
+                "rsync", "-avh", "--delete",
+                "--exclude", "gallery_server.out",
+                "--exclude", "gallery_server.err",
+                "--exclude", "*.sqlite-wal",
+                "--exclude", "*.sqlite-shm",
+                "-e", "ssh -o BatchMode=yes -o ConnectTimeout=8",
+                f"{sync_host}:~/.cache/pictures-index/",
+                f"{CACHE_DIR}/",
+            ]
+            _tool_log(f"Running: {' '.join(cmd)}")
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                _tool_log(line.rstrip("\r\n"))
+            rc_sync = proc.wait()
+            if rc_sync == 0:
+                _EMB_CACHE["mtime"] = 0.0
+                _CLIP_STATE["mtime"] = 0.0
+                _tool_log("Cache sync complete — in-memory CLIP/index caches invalidated.")
+            return rc_sync
+        cmds = [(label, _run_sync_cache)]
     elif action == "full_pass":
         label = f"Full Pass ({folder}: Index → Embed → Dedup)"
         idx_cmd = [py, str(TOOLS_DIR / "build_index.py"), folder]
@@ -1662,6 +2277,25 @@ async def api_tools_run(request: Request):
     threading.Thread(target=_run_tool_thread, args=(cmds,), daemon=True).start()
     return JSONResponse({"ok": True, "id": jid, "label": label})
 
+_UVICORN_SERVER = None
+_RESTART_REQUESTED = False
+
+async def api_tools_restart(request: Request):
+    global _RESTART_REQUESTED
+    with _TOOL_LOCK:
+        if _TOOL_JOB["running"]:
+            raise HTTPException(409, f"Cannot restart while job is running: {_TOOL_JOB['label']}")
+    _RESTART_REQUESTED = True
+    def _trigger_exit():
+        import time
+        time.sleep(0.15)
+        if _UVICORN_SERVER is not None:
+            _UVICORN_SERVER.should_exit = True
+        else:
+            os.execv(sys.executable, [sys.executable, *sys.argv])
+    threading.Thread(target=_trigger_exit, daemon=True).start()
+    return JSONResponse({"ok": True})
+
 async def api_tools_status(request: Request):
     with _TOOL_LOCK:
         return JSONResponse({
@@ -1685,40 +2319,74 @@ HTML = """<!doctype html>
   :root { --bg:#111317; --card:#1a1d24; --border:#2a2f3a; --text:#e8ecf1; --muted:#8f99a8; --accent:#6ca8ff; }
   * { box-sizing: border-box; }
   body { margin:0; font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif; background:var(--bg); color:var(--text); }
-  header { position:sticky; top:0; z-index:20; background:rgba(17,19,23,.92); backdrop-filter:blur(10px); border-bottom:1px solid var(--border); padding:12px 18px; display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
-  header h1 { margin:0; font-size:15px; font-weight:600; letter-spacing:.02em; margin-right:6px; }
-  input[type=search], select { background:var(--card); color:var(--text); border:1px solid var(--border); border-radius:8px; padding:8px 12px; font-size:13px; outline:none; }
-  input[type=search] { flex:1; min-width:220px; }
+  header { position:sticky; top:0; z-index:25; background:rgba(17,19,23,.94); backdrop-filter:blur(10px); border-bottom:1px solid var(--border); padding:8px 14px; display:flex; gap:8px; align-items:center; flex-wrap:nowrap; }
+  header h1 { margin:0; font-size:14.5px; font-weight:600; letter-spacing:.02em; margin-right:2px; white-space:nowrap; }
+  input[type=search], select { background:var(--card); color:var(--text); border:1px solid var(--border); border-radius:7px; padding:6px 10px; font-size:12.5px; outline:none; }
+  input[type=search] { flex:1; min-width:140px; }
   input[type=search]:focus, select:focus { border-color:var(--accent); }
-  .stat { font-size:12px; color:var(--muted); margin-left:auto; }
-  .tags-wrap { border-bottom:1px solid var(--border); padding:8px 18px; display:flex; gap:10px; align-items:flex-start; background:#14171d; }
-  .tags-ctrl { display:flex; gap:6px; align-items:center; flex-shrink:0; }
-  .tags-ctrl input { width:130px; padding:4px 8px; font-size:11.5px; border-radius:6px; }
-  .tags-ctrl select, .tags-ctrl button { padding:4px 8px; font-size:11.5px; border-radius:6px; }
-  .tags-bar { display:flex; gap:6px; flex-wrap:nowrap; overflow-x:auto; overflow-y:hidden; flex:1; padding-bottom:4px; scrollbar-width:thin; scrollbar-color:#3a4150 transparent; }
-  .tags-bar.expanded { flex-wrap:wrap; max-height:220px; overflow-x:hidden; overflow-y:auto; }
+  .stat { font-size:11.5px; color:var(--muted); white-space:nowrap; }
+  .app-shell { display:flex; align-items:flex-start; min-height:calc(100vh - 48px); }
+  .sidebar { width:268px; flex:0 0 268px; position:sticky; top:48px; height:calc(100vh - 48px); overflow-y:auto; background:#14171d; border-right:1px solid var(--border); padding:12px; display:flex; flex-direction:column; gap:12px; }
+  .sidebar.collapsed { display:none; }
+  .app-main { flex:1; min-width:0; }
+  @media (max-width:860px){ .sidebar { position:fixed; left:0; top:48px; z-index:30; box-shadow:8px 0 28px rgba(0,0,0,.6); } }
+  .sb-sec { display:flex; flex-direction:column; gap:7px; padding-bottom:10px; border-bottom:1px solid #202530; }
+  .sb-sec:last-child { border-bottom:none; padding-bottom:0; }
+  .sb-head { font-size:10.5px; font-weight:700; letter-spacing:.06em; text-transform:uppercase; color:var(--muted); display:flex; justify-content:space-between; align-items:center; }
+  .pill-row { display:flex; gap:4px; flex-wrap:wrap; }
+  .pill-btn { flex:1; min-width:48px; background:#1a1e26; color:var(--muted); border:1px solid var(--border); border-radius:6px; padding:4px 6px; font-size:11px; font-weight:500; cursor:pointer; text-align:center; transition:.12s; }
+  .pill-btn:hover { color:var(--text); border-color:#424c5e; }
+  .pill-btn.active { background:var(--accent); color:#0b1220; border-color:var(--accent); font-weight:600; }
+  .color-canvas-wrap { position:relative; border-radius:8px; overflow:hidden; border:1px solid var(--border); cursor:crosshair; }
+  #colorCanvas { display:block; width:100%; height:84px; }
+  .color-crosshair { position:absolute; width:12px; height:12px; border-radius:50%; border:2px solid #fff; box-shadow:0 0 4px rgba(0,0,0,.9); transform:translate(-50%,-50%); pointer-events:none; display:none; }
+  .swatch-row { display:flex; gap:5px; align-items:center; flex-wrap:wrap; }
+  .swatch-dot { width:18px; height:18px; border-radius:50%; border:1.5px solid rgba(255,255,255,.22); cursor:pointer; padding:0; transition:transform .1s; }
+  .swatch-dot:hover { transform:scale(1.18); border-color:#fff; }
+  .swatch-dot.active { outline:2px solid #fff; outline-offset:1px; }
+  .modal-swatch { width:26px; height:18px; border-radius:5px; border:1px solid rgba(255,255,255,.22); cursor:pointer; display:inline-block; vertical-align:middle; transition:transform .1s; }
+  .modal-swatch:hover { transform:scale(1.15); border-color:#fff; }
+  .tags-wrap { display:flex; flex-direction:column; gap:6px; }
+  .tags-ctrl { display:flex; gap:5px; align-items:center; }
+  .tags-ctrl input { width:100%; min-width:0; padding:4px 8px; font-size:11.5px; border-radius:6px; flex:1; }
+  .tags-ctrl select { padding:4px 6px; font-size:11.5px; border-radius:6px; }
+  .tags-bar { display:flex; gap:5px; flex-wrap:wrap; max-height:220px; overflow-y:auto; padding-right:2px; scrollbar-width:thin; scrollbar-color:#3a4150 transparent; }
   .chip { background:var(--card); border:1px solid var(--border); color:var(--muted); border-radius:999px; padding:3px 10px; font-size:11.5px; cursor:pointer; transition:.12s; white-space:nowrap; flex-shrink:0; }
   .chip:hover, .chip.active { background:var(--accent); color:#0b1220; border-color:var(--accent); font-weight:500; }
   main { padding:16px 18px; }
-  .masonry { column-count: 5; column-gap: 14px; }
-  @media (max-width:1400px){ .masonry { column-count:4; } }
-  @media (max-width:1050px){ .masonry { column-count:3; } }
-  @media (max-width:720px){ .masonry { column-count:2; } }
-  .card { break-inside:avoid; margin-bottom:14px; background:var(--card); border:1px solid var(--border); border-radius:10px; overflow:hidden; cursor:pointer; transition:transform .12s, border-color .12s; }
+  .masonry { display:flex; gap:14px; align-items:flex-start; }
+  .masonry-col { flex:1; min-width:0; display:flex; flex-direction:column; gap:14px; }
+  .card { position:relative; background:var(--card); border:1px solid var(--border); border-radius:10px; overflow:hidden; cursor:pointer; transition:transform .12s, border-color .12s, box-shadow .12s; }
   .card:hover { transform:translateY(-2px); border-color:var(--accent); }
-  .card img { width:100%; display:block; background:#0b0d10; }
+  .card.selected { border-color:var(--accent); box-shadow:0 0 0 2px var(--accent), 0 6px 20px rgba(108,168,255,.25); }
+  .card.selected::after { content:"✓"; position:absolute; top:8px; left:8px; width:22px; height:22px; border-radius:50%; background:var(--accent); color:#0b1220; font-size:13px; font-weight:800; display:flex; align-items:center; justify-content:center; box-shadow:0 2px 8px rgba(0,0,0,.6); pointer-events:none; }
+  .batch-bar { position:fixed; bottom:18px; left:50%; transform:translateX(-50%); z-index:45; background:rgba(20,24,32,.96); backdrop-filter:blur(12px); border:1px solid var(--accent); border-radius:12px; padding:8px 12px; display:none; align-items:center; gap:8px; box-shadow:0 12px 36px rgba(0,0,0,.7); flex-wrap:wrap; max-width:94vw; }
+  .card img { width:100%; display:block; background:#0b0d10; object-fit:cover; }
   .meta { padding:8px 10px; }
   .title { font-size:12.5px; font-weight:600; line-height:1.3; margin-bottom:2px; }
   .sub { font-size:11px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .load-more { display:block; margin:20px auto; padding:10px 24px; background:var(--card); color:var(--text); border:1px solid var(--border); border-radius:8px; cursor:pointer; font-size:13px; }
   .modal { position:fixed; inset:0; background:rgba(0,0,0,.85); z-index:50; display:none; align-items:center; justify-content:center; padding:24px; }
   .modal.open { display:flex; }
-  .modal-inner { background:var(--card); border:1px solid var(--border); border-radius:12px; max-width:1100px; max-height:90vh; width:100%; display:grid; grid-template-columns:1.5fr 1fr; overflow:hidden; }
-  .modal-img { background:#090b0e; display:flex; align-items:center; justify-content:center; max-height:90vh; overflow:hidden; }
-  .modal-img img { max-width:100%; max-height:88vh; object-fit:contain; }
-  .modal-info { padding:18px; overflow:auto; display:flex; flex-direction:column; gap:10px; }
-  .modal-info h2 { margin:0; font-size:17px; }
-  .modal-info p { margin:0; font-size:13px; line-height:1.5; color:#cfd6e0; }
+  .modal-inner { background:#14171e; border:1px solid var(--border); border-radius:14px; max-width:1180px; max-height:90vh; width:100%; display:grid; grid-template-columns:1.45fr 1fr; overflow:hidden; box-shadow:0 24px 64px rgba(0,0,0,.75); }
+  @media (max-width:860px){ .modal-inner { grid-template-columns:1fr; max-height:94vh; overflow-y:auto; } }
+  .modal-img { background:#080a0d; display:flex; align-items:center; justify-content:center; max-height:90vh; overflow:hidden; padding:10px; }
+  .modal-img img { max-width:100%; max-height:86vh; object-fit:contain; border-radius:6px; }
+  .modal-info { padding:20px 22px 16px; overflow-y:auto; display:flex; flex-direction:column; gap:14px; border-left:1px solid #202531; }
+  .modal-head { display:flex; align-items:flex-start; justify-content:space-between; gap:10px; }
+  .modal-info h2 { margin:0; font-size:18px; font-weight:650; line-height:1.25; letter-spacing:-.01em; }
+  .modal-meta-line { font-size:12px; color:#9aa4b4; margin-top:4px; line-height:1.35; }
+  .modal-desc { margin:0; font-size:13px; line-height:1.58; color:#d3dae4; background:#101319; border:1px solid #202632; border-left:2px solid #3c4d68; border-radius:8px; padding:10px 12px; cursor:pointer; transition:border-color .12s; }
+  .modal-desc:hover { border-color:#445878; }
+  .modal-sec { display:flex; flex-direction:column; gap:7px; }
+  .modal-sec-lbl { font-size:10px; font-weight:700; letter-spacing:.08em; text-transform:uppercase; color:#7e899b; display:flex; justify-content:space-between; align-items:center; }
+  .modal-palette-bar { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:7px 10px; background:#101319; border:1px solid #202632; border-radius:8px; flex-wrap:wrap; }
+  .modal-dock { margin-top:auto; padding-top:12px; border-top:1px solid #232936; display:flex; flex-direction:column; gap:10px; }
+  .modal-act-row { display:flex; gap:6px; flex-wrap:wrap; align-items:center; }
+  .modal-act-row .btn { padding:6px 10px; font-size:12px; }
+  .modal-path { font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:10.5px; color:#7c8698; word-break:break-all; line-height:1.4; }
+  .kbd-mini { display:inline-block; font-size:9.5px; font-weight:700; padding:0 4px; margin-left:4px; border-radius:3px; background:rgba(255,255,255,.07); border:1px solid rgba(255,255,255,.12); color:#9fb0c8; font-family:ui-monospace, monospace; vertical-align:1px; }
+  .btn:not(.sec) .kbd-mini { background:rgba(0,0,0,.18); border-color:rgba(0,0,0,.22); color:#0b1220; }
   .btn { background:var(--accent); color:#0b1220; border:none; border-radius:7px; padding:8px 12px; font-size:12.5px; font-weight:600; cursor:pointer; }
   .btn.sec { background:transparent; color:var(--text); border:1px solid var(--border); }
   .explore-head { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:14px; }
@@ -1744,67 +2412,164 @@ HTML = """<!doctype html>
   .tools-menu.open { display:flex; flex-direction:column; gap:3px; }
   .tools-item { background:transparent; color:var(--text); border:none; border-radius:7px; padding:8px 10px; text-align:left; font-size:12.5px; cursor:pointer; display:flex; justify-content:space-between; align-items:center; gap:8px; }
   .tools-item:hover { background:#1e242c; color:var(--accent); }
+  .tools-item.needs-run { background:rgba(255,184,108,.10); border-left:2px solid #ffb86c; padding-left:8px; }
+  .tools-item.needs-run:hover { background:rgba(255,184,108,.18); }
+  .tool-badge-warn { font-size:10.5px; font-weight:600; color:#ffb86c; background:rgba(255,184,108,.16); padding:1px 6px; border-radius:4px; white-space:nowrap; }
+  .tool-dot { display:inline-block; width:7px; height:7px; border-radius:50%; background:#ffb86c; margin-left:5px; vertical-align:middle; box-shadow:0 0 6px rgba(255,184,108,.8); }
   .tools-sep { height:1px; background:var(--border); margin:4px 2px; }
   .tool-log { background:#090b0e; border:1px solid var(--border); border-radius:8px; padding:10px 12px; font-family:ui-monospace, monospace; font-size:11.5px; line-height:1.45; color:#cfd6e0; max-height:55vh; overflow:auto; white-space:pre-wrap; word-break:break-word; }
+  .inbox-card { display:grid; grid-template-columns:230px 1fr; gap:16px; background:var(--card); border:1px solid var(--border); border-radius:10px; padding:12px; align-items:start; }
+  @media (max-width:760px){ .inbox-card { grid-template-columns:1fr; } }
+  .inbox-sug { width:100%; display:grid; grid-template-columns:114px 1fr auto; gap:12px; align-items:center; background:#12161c; border:1px solid var(--border); border-radius:8px; padding:6px 10px 6px 6px; color:var(--text); text-align:left; cursor:pointer; transition:border-color .12s, background .12s; }
+  .inbox-sug:hover { border-color:var(--accent); background:#18202c; }
+  .inbox-sug:hover .inbox-move-pill { background:var(--accent); color:#0b1220; border-color:var(--accent); }
+  .inbox-ex-pair { display:flex; gap:4px; }
+  .inbox-ex-thumb { width:54px; height:54px; object-fit:cover; border-radius:5px; border:1px solid var(--border); background:#090b0e; display:block; }
+  .inbox-move-pill { font-size:11.5px; font-weight:600; padding:4px 9px; border-radius:6px; border:1px solid var(--border); color:var(--accent); white-space:nowrap; }
+  .inbox-badge { display:inline-block; font-size:10px; font-weight:600; padding:1px 6px; border-radius:4px; background:#233044; color:#8ec5ff; margin-left:6px; vertical-align:middle; }
 </style>
 </head>
 <body>
 <header>
+  <button class="btn sec" id="sidebarToggleBtn" onclick="toggleSidebar()" title="Toggle sidebar ([)" style="padding:5px 9px;font-size:13px;">☰</button>
   <h1>Pictures</h1>
-  <button class="btn" id="tabGallery" onclick="switchTab('gallery')">Gallery</button>
-  <button class="btn sec" id="tabExplore" onclick="switchTab('explore')">Explore (2AFC)</button>
-  <button class="btn sec" id="tabInbox" onclick="switchTab('inbox')">Inbox / Auto-File</button>
-  <button class="btn sec" id="tabMisfiled" onclick="switchTab('misfiled')">Likely Misfiled</button>
-  <button class="btn sec" id="tabDups" onclick="switchTab('dups')">Duplicates</button>
-  <input id="q" type="search" placeholder="Search titles, tags, or switch to Visual (CLIP) for natural-language visual search..." />
+  <button class="btn" id="tabGallery" onclick="switchTab('gallery')" style="padding:6px 10px;">Gallery</button>
+  <button class="btn sec" id="tabExplore" onclick="switchTab('explore')" style="padding:6px 10px;">Explore</button>
+  <button class="btn sec" id="tabInbox" onclick="switchTab('inbox')" style="padding:6px 10px;">Inbox</button>
+  <button class="btn sec" id="tabDups" onclick="switchTab('dups')" style="padding:6px 10px;">Dups</button>
+  <input id="q" type="search" placeholder="Search titles, tags, or Visual (CLIP)..." />
   <select id="mode">
     <option value="fts">Keyword / Tag</option>
     <option value="visual">Visual (CLIP)</option>
   </select>
-  <select id="folder"><option value="">All folders</option></select>
-  <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:4px;cursor:pointer;white-space:nowrap;">
-    <input id="subfolders" type="checkbox" /> Subfolders
-  </label>
-  <button class="btn sec" id="recentBtn" title="Show newly added / recently modified images first (n)">Recent</button>
-  <button class="btn sec" id="brainstormBtn" title="Shuffle images randomly (click again to reshuffle; Reset to restore order)">Brainstorm</button>
-  <button class="btn sec" id="clearBtn">Reset</button>
-  <button class="btn sec" id="helpBtn" onclick="toggleHelp()" title="Keyboard shortcuts (?)">?</button>
+  <span class="stat" id="stat">Loading...</span>
+  <button class="btn sec" id="helpBtn" onclick="toggleHelp()" title="Keyboard shortcuts (?)" style="padding:6px 9px;">?</button>
   <div class="tools-wrap">
-    <button class="btn sec" id="toolsBtn" onclick="toggleToolsMenu(event)">Tools ▾</button>
+    <button class="btn sec" id="toolsBtn" onclick="toggleToolsMenu(event)" style="padding:6px 10px;">Tools ▾</button>
     <div class="tools-menu" id="toolsMenu">
       <button class="tools-item" onclick="runTool('ingest_inbox')"><span>Ingest &amp; Clean _Inbox</span><span class="sub">hygiene</span></button>
       <button class="tools-item" onclick="runTool('index_folder')"><span id="toolIndexLbl">Index Current Folder</span><span class="sub">SQLite</span></button>
       <button class="tools-item" onclick="runTool('hydrate_index')"><span id="toolHydrateLbl">Hydrate &amp; Index Folder</span><span class="sub">GDrive</span></button>
       <button class="tools-item" onclick="runTool('index_folder', true)"><span id="toolThumbsLbl">Force Rebuild Thumbs</span><span class="sub">EXIF/alpha</span></button>
-      <button class="tools-item" onclick="runTool('embed')"><span>Update CLIP Embeddings</span><span class="sub">MPS</span></button>
-      <button class="tools-item" onclick="runTool('dedup')"><span>Rescan Duplicates</span><span class="sub">pHash</span></button>
+      <button class="tools-item" id="toolEmbedBtn" onclick="runTool('embed')"><span>Update CLIP Embeddings</span><span class="sub" id="toolEmbedSub">MPS</span></button>
+      <button class="tools-item" onclick="runTool('perceptual')"><span>Update Perceptual &amp; Color</span><span class="sub">OKLab</span></button>
+      <button class="tools-item" id="toolDedupBtn" onclick="runTool('dedup')"><span>Rescan Duplicates</span><span class="sub" id="toolDedupSub">pHash</span></button>
       <button class="tools-item" onclick="runTool('validate')"><span>Validate &amp; Prune Stale DB</span><span class="sub">cloud-safe</span></button>
+      <div class="tools-sep"></div>
+      <button class="tools-item" onclick="runTool('stamp_xmp')"><span id="toolStampXmpLbl">Stamp Folder XMP</span><span class="sub">XMP/IPTC</span></button>
+      <button class="tools-item" id="toolVlmBtn" onclick="runTool('repair_vlm')"><span>VLM Tag Untagged</span><span class="sub" id="toolVlmSub">MLX</span></button>
+      <button class="tools-item" onclick="runTool('rename_xmp')"><span id="toolRenameXmpLbl">Rename Generic from XMP</span><span class="sub">slugs</span></button>
+      <div class="tools-sep"></div>
+      <button class="tools-item" onclick="runTool('sync_cache')"><span>Pull Cache from __SYNC_HOST__</span><span class="sub">rsync</span></button>
       <div class="tools-sep"></div>
       <button class="tools-item" onclick="runTool('full_pass')"><span><b>Full Pass</b> (Index → Embed → Dedup)</span></button>
       <button class="tools-item" id="toolShowLogBtn" style="display:none" onclick="openToolsModal()"><span>View Last / Active Job Log</span><span class="sub">log</span></button>
+      <div class="tools-sep"></div>
+      <button class="tools-item" onclick="restartServer()"><span>Restart Server</span><span class="sub">reload</span></button>
     </div>
   </div>
-  <span id="simBar" style="display:none;align-items:center;gap:6px;font-size:12px;">
-    <span class="chip active" id="simChip" style="cursor:pointer;" onclick="clearSimilar()" title="Clear More Like This filter"></span>
-    <label style="display:flex;align-items:center;gap:4px;color:var(--muted);white-space:nowrap;">
-      Min sim:
-      <input id="simSlider" type="range" min="0" max="0.90" step="0.02" value="0.20" style="width:90px;accent-color:var(--accent);" />
-      <span id="simVal" style="min-width:30px;color:var(--text);font-family:ui-monospace,monospace;">0.20</span>
-    </label>
-  </span>
-  <span class="stat" id="stat">Loading...</span>
 </header>
-<div class="tags-wrap" id="tagsWrap">
-  <div class="tags-ctrl">
-    <input id="tagFilter" type="search" placeholder="Filter tags..." />
-    <select id="tagSort">
-      <option value="count">Count ↓</option>
-      <option value="alpha">A–Z</option>
+<div class="app-shell">
+<aside class="sidebar" id="sidebar">
+  <div class="sb-sec">
+    <div class="sb-head"><span>Order &amp; Sample</span><button class="btn sec" id="clearBtn" style="padding:2px 7px;font-size:10.5px;">Reset</button></div>
+    <select id="sortMode" style="width:100%;">
+      <option value="">Default (Tagged / Folder)</option>
+      <option value="recent">Recent (Newest First)</option>
+      <option value="dark">Lightness: Dark → Light (L*)</option>
+      <option value="light">Lightness: Light → Dark (L*)</option>
+      <option value="vivid">Chroma: Vivid → Muted</option>
+      <option value="minimal">Complexity: Minimal → Dense</option>
+      <option value="dense">Complexity: Dense → Minimal</option>
+      <option value="typical">Centroid: Prototypical</option>
+      <option value="outlier">Centroid: Outliers / Surprising</option>
     </select>
-    <button class="btn sec" id="tagExpand" onclick="toggleTagExpand()">Expand</button>
+    <div style="display:flex;gap:5px;">
+      <button class="btn sec" id="brainstormBtn" style="flex:1;padding:5px 7px;font-size:11.5px;" title="Uniform random shuffle (b)">Brainstorm</button>
+      <button class="btn sec" id="stratifiedBtn" style="flex:1;padding:5px 7px;font-size:11.5px;" title="Balanced round-robin shuffle across folders">Stratified</button>
+      <button class="btn sec" id="recentBtn" style="display:none">Recent</button>
+    </div>
   </div>
-  <div class="tags-bar" id="tagsBar"></div>
-</div>
+
+  <div class="sb-sec">
+    <div class="sb-head">
+      <span>Color &amp; Perceptual (OKLab)</span>
+      <span id="colorActiveBadge" style="display:none;align-items:center;gap:4px;">
+        <span id="colorActiveDot" style="display:inline-block;width:11px;height:11px;border-radius:3px;border:1px solid #fff;"></span>
+        <button class="btn sec" onclick="clearColorFilter()" style="padding:1px 5px;font-size:10px;">×</button>
+      </span>
+    </div>
+    <div class="color-canvas-wrap" id="colorCanvasWrap" title="Click or drag to filter by OKLab hue & lightness">
+      <canvas id="colorCanvas" width="240" height="84"></canvas>
+      <div class="color-crosshair" id="colorCrosshair"></div>
+    </div>
+    <div class="swatch-row" id="swatchRow">
+      <button class="swatch-dot" style="background:#d93829" onclick="setColorFilter('#d93829')" title="Crimson"></button>
+      <button class="swatch-dot" style="background:#e87a24" onclick="setColorFilter('#e87a24')" title="Orange"></button>
+      <button class="swatch-dot" style="background:#e8c538" onclick="setColorFilter('#e8c538')" title="Ochre / Yellow"></button>
+      <button class="swatch-dot" style="background:#3da35d" onclick="setColorFilter('#3da35d')" title="Green"></button>
+      <button class="swatch-dot" style="background:#26a69a" onclick="setColorFilter('#26a69a')" title="Teal"></button>
+      <button class="swatch-dot" style="background:#2e6fd9" onclick="setColorFilter('#2e6fd9')" title="Cobalt Blue"></button>
+      <button class="swatch-dot" style="background:#7e4dd2" onclick="setColorFilter('#7e4dd2')" title="Violet"></button>
+      <button class="swatch-dot" style="background:#d64f92" onclick="setColorFilter('#d64f92')" title="Magenta"></button>
+      <input id="colorNative" type="color" value="#2e6fd9" title="Custom color" style="width:22px;height:20px;border:none;background:transparent;padding:0;cursor:pointer;" onchange="setColorFilter(this.value)" />
+    </div>
+    <div id="colorTolRow" style="display:none;align-items:center;gap:6px;font-size:11px;color:var(--muted);">
+      <span>ΔE tol:</span>
+      <input id="colorTolSlider" type="range" min="0.06" max="0.34" step="0.01" value="0.16" style="flex:1;accent-color:var(--accent);" />
+      <span id="colorTolVal" style="font-family:ui-monospace,monospace;color:var(--text);">0.16</span>
+    </div>
+    <div class="pill-row" id="chromaPills">
+      <button class="pill-btn active" data-val="" onclick="setPerceptualPill('chroma','')">Any</button>
+      <button class="pill-btn" data-val="mono" onclick="setPerceptualPill('chroma','mono')">B&amp;W</button>
+      <button class="pill-btn" data-val="color" onclick="setPerceptualPill('chroma','color')">Color</button>
+      <button class="pill-btn" data-val="vivid" onclick="setPerceptualPill('chroma','vivid')">Vivid</button>
+    </div>
+    <div class="pill-row" id="lightnessPills">
+      <button class="pill-btn active" data-val="" onclick="setPerceptualPill('lightness','')">Key: Any</button>
+      <button class="pill-btn" data-val="dark" onclick="setPerceptualPill('lightness','dark')">Dark</button>
+      <button class="pill-btn" data-val="mid" onclick="setPerceptualPill('lightness','mid')">Mid</button>
+      <button class="pill-btn" data-val="light" onclick="setPerceptualPill('lightness','light')">Light</button>
+    </div>
+    <div class="pill-row" id="aspectPills">
+      <button class="pill-btn active" data-val="" onclick="setPerceptualPill('aspect','')">Any</button>
+      <button class="pill-btn" data-val="landscape" onclick="setPerceptualPill('aspect','landscape')">Wide</button>
+      <button class="pill-btn" data-val="square" onclick="setPerceptualPill('aspect','square')">Square</button>
+      <button class="pill-btn" data-val="portrait" onclick="setPerceptualPill('aspect','portrait')">Tall</button>
+    </div>
+  </div>
+
+  <div class="sb-sec">
+    <div class="sb-head"><span>Organization</span></div>
+    <select id="folder" style="width:100%;"><option value="">All folders</option></select>
+    <label style="font-size:11.5px;color:var(--muted);display:flex;align-items:center;gap:5px;cursor:pointer;">
+      <input id="subfolders" type="checkbox" /> Include subfolders
+    </label>
+  </div>
+
+  <div class="sb-sec" id="simBar" style="display:none;">
+    <div class="sb-head"><span>Similarity Anchor</span></div>
+    <span class="chip active" id="simChip" style="cursor:pointer;white-space:normal;" onclick="clearSimilar()" title="Clear More Like This filter"></span>
+    <label style="display:flex;align-items:center;gap:6px;font-size:11px;color:var(--muted);">
+      <span>Min sim:</span>
+      <input id="simSlider" type="range" min="0" max="0.90" step="0.02" value="0.20" style="flex:1;accent-color:var(--accent);" />
+      <span id="simVal" style="min-width:28px;color:var(--text);font-family:ui-monospace,monospace;">0.20</span>
+    </label>
+  </div>
+
+  <div class="sb-sec tags-wrap" id="tagsWrap">
+    <div class="sb-head"><span>Semantic Tags</span></div>
+    <div class="tags-ctrl">
+      <input id="tagFilter" type="search" placeholder="Filter tags..." />
+      <select id="tagSort">
+        <option value="count">Count ↓</option>
+        <option value="alpha">A–Z</option>
+      </select>
+    </div>
+    <div class="tags-bar" id="tagsBar"></div>
+  </div>
+</aside>
+<div class="app-main">
 <main id="galleryView">
   <div class="masonry" id="grid"></div>
   <button class="load-more" id="moreBtn" style="display:none">Load more</button>
@@ -1872,66 +2637,109 @@ HTML = """<!doctype html>
     <span class="sub" id="inboxStat">Loading _Inbox...</span>
     <button class="btn sec" style="margin-left:auto" onclick="loadInbox(true)">Refresh Batch</button>
   </div>
+  <div id="inboxNonImgBar" style="display:none;align-items:center;gap:10px;margin-bottom:12px;padding:8px 12px;border-radius:8px;background:#141820;border:1px solid var(--border);font-size:12px;color:var(--muted);flex-wrap:wrap;"></div>
   <div id="inboxList" style="display:flex;flex-direction:column;gap:14px;"></div>
   <button class="load-more" id="inboxMoreBtn" style="display:none" onclick="loadInbox(false)">Load next 12 from _Inbox</button>
 </main>
-<main id="misfiledView" style="display:none">
-  <div style="display:flex;align-items:center;gap:12px;margin-bottom:14px;flex-wrap:wrap;">
-    <h2 style="margin:0;font-size:16px;">Likely Misfiled (CLIP Centroid Outliers)</h2>
-    <select id="misfiledScope" onchange="loadMisfiled(true)">
-      <option value="catchalls">Catch-all folders (_Misc, Illustration, Posters, Things...)</option>
-      <option value="misc">All _Misc folders only</option>
-      <option value="illustration">Art/Illustration (loose)</option>
-      <option value="all">Entire indexed library (16k+)</option>
-    </select>
-    <span class="sub" id="misfiledStat">Ready</span>
-  </div>
-  <div id="misfiledList" style="display:flex;flex-direction:column;gap:12px;"></div>
-  <button class="load-more" id="misfiledMoreBtn" style="display:none" onclick="loadMisfiled(false)">Load next 20 outliers</button>
-</main>
 <main id="dupsView" style="display:none">
-  <div style="display:flex;align-items:center;gap:12px;margin-bottom:14px;flex-wrap:wrap;">
+  <div style="display:flex;align-items:center;gap:10px;margin-bottom:14px;flex-wrap:wrap;">
     <h2 style="margin:0;font-size:16px;">Visual Near-Duplicates (moves losers to _Inbox/_Duplicates)</h2>
     <span class="sub" id="dupsStat">Loading...</span>
-    <button class="btn sec" style="margin-left:auto" onclick="loadDups(true)">Refresh</button>
+    <button class="btn sec" id="dupsResetIgnoredBtn" style="margin-left:auto;display:none" onclick="resetIgnoredDups()" title="Clear all 'Not Duplicates' marks so they show up again">Reset Ignored (0)</button>
+    <button class="btn sec" id="dupsRefreshBtn" style="margin-left:auto" onclick="loadDups(true)">Refresh</button>
   </div>
   <div id="dupsList" style="display:flex;flex-direction:column;gap:14px;"></div>
   <button class="load-more" id="dupsMoreBtn" style="display:none" onclick="loadDups(false)">Load next 20 clusters</button>
 </main>
+</div>
+</div>
+<div class="batch-bar" id="batchBar">
+  <span style="font-size:12.5px;font-weight:700;color:var(--accent);white-space:nowrap;" id="batchCount">0 selected</span>
+  <input id="batchTagInput" type="search" placeholder="+ tag(s) for all (Enter)..." style="width:185px;min-width:130px;padding:5px 8px;font-size:12px;" onkeydown="if(event.key==='Enter'){event.preventDefault();batchAddTag();}" />
+  <button class="btn" style="padding:5px 10px;font-size:12px;" id="batchTagBtn" onclick="batchAddTag()">+ Tag All</button>
+  <span style="width:1px;height:20px;background:var(--border);"></span>
+  <div id="batchPicker" style="display:flex;gap:4px;align-items:center;">
+    <select id="bBucket" style="width:110px;padding:5px 6px;font-size:11.5px;" onchange="onPickerL1(this, state.folderTree)"></select>
+    <select id="bGroup" style="width:115px;padding:5px 6px;font-size:11.5px;" onchange="onPickerL2(this, state.folderTree)" disabled><option value="">Group...</option></select>
+    <select id="bSubfolder" style="width:110px;padding:5px 6px;font-size:11.5px;" disabled><option value="">Subgroup...</option></select>
+    <button class="btn sec" style="padding:5px 9px;font-size:12px;" id="batchMoveBtn" onclick="batchMoveAll()">Move All</button>
+  </div>
+  <button class="btn sec" style="padding:5px 9px;font-size:12px;" onclick="clearSelection()">Clear</button>
+</div>
 <div class="modal" id="modal">
   <div class="modal-inner" onclick="event.stopPropagation()">
     <div class="modal-img"><img id="mImg" /></div>
     <div class="modal-info">
-      <h2 id="mTitle"></h2>
-      <div class="sub" id="mArtist"></div>
-      <p id="mDesc"></p>
-      <div id="mTags" style="display:flex;gap:5px;flex-wrap:wrap;"></div>
-      <div class="sub" id="mPath" style="white-space:normal;word-break:break-all;margin-top:auto;"></div>
-      <div style="border-top:1px solid var(--border);padding-top:10px;display:flex;flex-direction:column;gap:6px;">
-        <div style="font-size:11px;color:var(--muted);font-weight:600;">REFILE TO FOLDER</div>
-        <div style="display:flex;gap:6px;flex-wrap:wrap;" id="mPicker">
-          <select id="mBucket" style="flex:1;min-width:110px;" onchange="onPickerL1(this, state.folderTree)"></select>
-          <select id="mGroup" style="flex:1;min-width:120px;" onchange="onPickerL2(this, state.folderTree)" disabled><option value="">Group...</option></select>
-          <select id="mSubfolder" style="flex:1;min-width:120px;" disabled><option value="">Subgroup...</option></select>
-          <button class="btn" id="mMoveBtn" onclick="refileFromModal()">Move</button>
+      <div class="modal-head">
+        <div style="min-width:0;">
+          <h2 id="mTitle" title="Click or press E to edit info" style="cursor:pointer;" onclick="openMetaEditor()"></h2>
+          <div class="modal-meta-line" id="mArtist" style="cursor:pointer;" onclick="openMetaEditor()"></div>
+        </div>
+        <button class="btn sec" id="mEditMetaBtn" onclick="openMetaEditor()" style="padding:4px 8px;font-size:11px;flex-shrink:0;" title="Edit title, artist & description (E)">Edit<span class="kbd-mini">E</span></button>
+      </div>
+
+      <p class="modal-desc" id="mDesc" title="Click or press E to edit" onclick="openMetaEditor()"></p>
+
+      <div id="mEditBox" style="display:none;flex-direction:column;gap:7px;background:#101319;border:1px solid var(--accent);border-radius:10px;padding:10px;">
+        <div class="modal-sec-lbl"><span>Edit Metadata (XMP + SQLite)</span><span style="font-weight:400;text-transform:none;">⌘↵ save · Esc cancel</span></div>
+        <input id="mEditTitle" type="text" placeholder="Title..." style="background:var(--card);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 9px;font-size:12.5px;" onkeydown="if((event.metaKey||event.ctrlKey)&&event.key==='Enter') saveMetaEditor();" />
+        <input id="mEditArtist" type="text" placeholder="Artist / Credit..." style="background:var(--card);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 9px;font-size:12px;" onkeydown="if((event.metaKey||event.ctrlKey)&&event.key==='Enter') saveMetaEditor();" />
+        <textarea id="mEditDesc" rows="3" placeholder="Description / lede..." style="background:var(--card);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 9px;font-size:12px;font-family:inherit;resize:vertical;" onkeydown="if((event.metaKey||event.ctrlKey)&&event.key==='Enter') saveMetaEditor();"></textarea>
+        <div style="display:flex;gap:6px;justify-content:flex-end;">
+          <button class="btn sec" style="padding:4px 10px;font-size:11.5px;" onclick="closeMetaEditor()">Cancel</button>
+          <button class="btn" id="mSaveMetaBtn" style="padding:4px 12px;font-size:11.5px;" onclick="saveMetaEditor()">Save Info</button>
         </div>
       </div>
-      <div style="display:flex;gap:8px;margin-top:6px;flex-wrap:wrap;align-items:center;">
-        <button class="btn" id="mSimilar" onclick="moreLikeThis()">More Like This</button>
-        <div class="tools-wrap">
-          <button class="btn sec" id="mPostBtn" onclick="togglePostMenu(event)">Post to ▾</button>
-          <div class="tools-menu" id="postMenu" style="bottom:calc(100% + 6px);top:auto;left:0;right:auto;min-width:215px;">
-            <button class="tools-item" onclick="postCurrentTo('bluesky')"><span>Bluesky</span><span class="sub">copy + compose</span></button>
-            <button class="tools-item" onclick="postCurrentTo('tumblr')"><span>Tumblr</span><span class="sub">copy + compose</span></button>
-            <div class="tools-sep"></div>
-            <button class="tools-item" onclick="postCurrentTo('copy_img')"><span>Copy Image</span><span class="sub">⌘V anywhere</span></button>
-            <button class="tools-item" onclick="postCurrentTo('copy_txt')"><span>Copy Caption &amp; Tags</span><span class="sub">text</span></button>
+
+      <div class="modal-palette-bar" id="mPalette" style="display:none;"></div>
+
+      <div class="modal-sec">
+        <div class="modal-sec-lbl"><span>Tags</span><span style="font-weight:400;text-transform:none;">press <span class="kbd-mini">T</span> to add</span></div>
+        <div id="mTags" style="display:flex;gap:5px;flex-wrap:wrap;align-items:center;"></div>
+        <div style="display:flex;gap:6px;align-items:center;margin-top:2px;">
+          <input id="mAddTagInput" type="search" placeholder="+ add tag(s), comma-separated (Enter)..." style="flex:1;padding:5px 9px;font-size:11.5px;min-width:0;" onkeydown="if(event.key==='Enter'){event.preventDefault();addTagToCurrent();}" />
+          <button class="btn sec" style="padding:5px 10px;font-size:11.5px;" onclick="addTagToCurrent()">+ Tag</button>
+        </div>
+      </div>
+
+      <div class="modal-dock">
+        <div class="modal-sec">
+          <div class="modal-sec-lbl"><span>Refile to Folder</span></div>
+          <div style="display:flex;gap:5px;flex-wrap:wrap;" id="mPicker">
+            <select id="mBucket" style="flex:1;min-width:100px;padding:5px 8px;font-size:12px;" onchange="onPickerL1(this, state.folderTree); if(!this.value) clearLastRefileDest();"></select>
+            <select id="mGroup" style="flex:1;min-width:110px;padding:5px 8px;font-size:12px;" onchange="onPickerL2(this, state.folderTree)" disabled><option value="">Group...</option></select>
+            <select id="mSubfolder" style="flex:1;min-width:110px;padding:5px 8px;font-size:12px;" disabled><option value="">Subgroup...</option></select>
+            <button class="btn" id="mMoveBtn" style="padding:5px 12px;font-size:12px;" onclick="refileFromModal()">Move</button>
           </div>
         </div>
-        <button class="btn sec" id="mReveal">Reveal in Finder</button>
-        <button class="btn sec" onclick="closeModal()">Close</button>
+
+        <div class="modal-act-row">
+          <button class="btn" id="mSimilar" onclick="moreLikeThis()">More Like This<span class="kbd-mini">M</span></button>
+          <div class="tools-wrap">
+            <button class="btn sec" id="mPostBtn" onclick="togglePostMenu(event)">Post to ▾</button>
+            <div class="tools-menu" id="postMenu" style="bottom:calc(100% + 6px);top:auto;left:0;right:auto;min-width:215px;">
+              <button class="tools-item" onclick="postCurrentTo('bluesky')"><span>Bluesky</span><span class="sub">copy + compose</span></button>
+              <button class="tools-item" onclick="postCurrentTo('tumblr')"><span>Tumblr</span><span class="sub">copy + compose</span></button>
+              <div class="tools-sep"></div>
+              <button class="tools-item" onclick="postCurrentTo('share')"><span>Share / Save Image</span><span class="sub">iPad / download</span></button>
+              <button class="tools-item" onclick="postCurrentTo('copy_img')"><span>Copy Image</span><span class="sub">⌘V anywhere</span></button>
+              <button class="tools-item" onclick="postCurrentTo('copy_txt')"><span>Copy Caption &amp; Tags</span><span class="sub">text</span></button>
+            </div>
+          </div>
+          <button class="btn sec" id="mCopyPath" onclick="copyCurrentPath()">Copy Path<span class="kbd-mini">C</span></button>
+          <button class="btn sec" id="mReveal">Finder<span class="kbd-mini">F</span></button>
+        </div>
+
+        <div class="modal-act-row">
+          <button class="btn sec" id="mRenameBtn" onclick="renameCurrentItem()">Rename<span class="kbd-mini">R</span></button>
+          <button class="btn sec" id="mAutoRenameBtn" onclick="autoRenameCurrentItem()" title="Auto-rename file from Title / Artist / Description (A)">Auto-Rename<span class="kbd-mini">A</span></button>
+          <button class="btn sec" id="mRetagBtn" onclick="retagCurrentItem()" title="Re-run local Qwen2.5-VL tagger on this image (V)">Re-tag VLM<span class="kbd-mini">V</span></button>
+          <button class="btn sec" style="margin-left:auto;" onclick="closeModal()">Close<span class="kbd-mini">Esc</span></button>
+        </div>
+
+        <div class="modal-path" id="mPath"></div>
+        <div class="sub" id="mPostHint" style="font-size:11px;color:#7ee787;min-height:14px;"></div>
       </div>
-      <div class="sub" id="mPostHint" style="font-size:11px;color:#7ee787;min-height:14px;"></div>
     </div>
   </div>
 </div>
@@ -1947,7 +2755,7 @@ HTML = """<!doctype html>
         <div class="metric-row"><span>Toggle this help</span><span class="kbd">?</span></div>
         <div class="metric-row"><span>Focus search box</span><span class="kbd">/</span></div>
         <div class="metric-row"><span>Close overlay / blur input</span><span class="kbd">Esc</span></div>
-        <div class="metric-row"><span>Switch tabs (Gallery → Dups)</span><span><span class="kbd">1</span>–<span class="kbd">5</span></span></div>
+        <div class="metric-row"><span>Switch tabs (Gallery → Dups)</span><span><span class="kbd">1</span>–<span class="kbd">4</span></span></div>
         <div class="sub" style="font-weight:600;margin:14px 0 6px;color:var(--text);">Gallery Mode</div>
         <div class="metric-row"><span>Brainstorm (shuffle / reshuffle)</span><span class="kbd">b</span></div>
         <div class="metric-row"><span>Recent / newly added first</span><span class="kbd">n</span></div>
@@ -1959,8 +2767,12 @@ HTML = """<!doctype html>
       <div>
         <div class="sub" style="font-weight:600;margin-bottom:6px;color:var(--text);">Detail Lightbox Modal</div>
         <div class="metric-row"><span>Previous / Next image</span><span><span class="kbd">←</span> <span class="kbd">→</span></span></div>
-        <div class="metric-row"><span>Reveal in Finder</span><span class="kbd">f</span></div>
+        <div class="metric-row"><span>Edit Title / Artist / Description</span><span class="kbd">e</span></div>
+        <div class="metric-row"><span>Add Tag (focus tag input)</span><span class="kbd">t</span></div>
+        <div class="metric-row"><span>Rename / Auto-Rename from XMP</span><span><span class="kbd">r</span> / <span class="kbd">a</span></span></div>
+        <div class="metric-row"><span>Re-tag with VLM</span><span class="kbd">v</span></div>
         <div class="metric-row"><span>More Like This (CLIP)</span><span class="kbd">m</span></div>
+        <div class="metric-row"><span>Copy Path / Reveal in Finder</span><span><span class="kbd">c</span> / <span class="kbd">f</span></span></div>
         <div class="sub" style="font-weight:600;margin:14px 0 6px;color:var(--text);">Explore (2AFC) Mode</div>
         <div class="metric-row"><span>Pick Left / Right</span><span><span class="kbd">a</span> / <span class="kbd">d</span></span></div>
         <div class="metric-row"><span>Neither (escape bind)</span><span class="kbd">s</span></div>
@@ -1984,7 +2796,7 @@ HTML = """<!doctype html>
   </div>
 </div>
 <script>
-let state = { q:"", mode:"fts", folder:"", subfolders:false, tag:"", similarTo:"", similarLabel:"", minSim:0.20, sort:"", seed:0, offset:0, limit:100, total:0, loading:false, reqId:0, items:[], currentIdx:-1, currentItem:null, allTags:[], tagSort:"count", tagFilter:"", folderTree:{} };
+let state = { q:"", mode:"fts", folder:"", subfolders:false, tag:"", similarTo:"", similarLabel:"", minSim:0.20, color:"", colorTol:0.16, chroma:"", lightness:"", aspect:"", sort:"", seed:0, offset:0, limit:100, total:0, loading:false, reqId:0, items:[], currentIdx:-1, currentItem:null, allTags:[], tagSort:"count", tagFilter:"", folderTree:{} };
 const grid = document.getElementById("grid");
 const stat = document.getElementById("stat");
 const moreBtn = document.getElementById("moreBtn");
@@ -2029,18 +2841,163 @@ async function loadStats() {
   }
   state.allTags = s.top_tags || [];
   state.folderTree = s.folder_tree || {};
-  document.getElementById("mBucket").innerHTML = buildBucketOptions(state.folderTree);
+  const mModalOpen = document.getElementById("modal").classList.contains("open");
+  const mBucketEl = document.getElementById("mBucket");
+  if (!mModalOpen || mBucketEl.options.length <= 1) {
+    mBucketEl.innerHTML = buildBucketOptions(state.folderTree);
+    const saved = getLastRefileDest();
+    if (saved) applyPickerDest(document.getElementById("mPicker"), saved, state.folderTree);
+  }
+  const bBucketEl = document.getElementById("bBucket");
+  if (bBucketEl && bBucketEl.options.length <= 1) {
+    bBucketEl.innerHTML = buildBucketOptions(state.folderTree);
+  }
+  updateToolHealthUI(s.tool_health || {});
   renderTags();
 }
+
+function updateToolHealthUI(h) {
+  state.toolHealth = h || {};
+  const embMiss = h.emb_missing || 0;
+  const embStale = h.emb_stale || 0;
+  const embDiff = embMiss + embStale;
+  const embedBtn = document.getElementById("toolEmbedBtn");
+  const embedSub = document.getElementById("toolEmbedSub");
+  if (embedBtn && embedSub) {
+    if (embDiff > 0) {
+      embedBtn.classList.add("needs-run");
+      embedBtn.title = `${embMiss} new/moved to embed, ${embStale} stale path(s) to prune`;
+      embedSub.className = "tool-badge-warn";
+      embedSub.textContent = `${embDiff} out of sync`;
+    } else {
+      embedBtn.classList.remove("needs-run");
+      embedBtn.title = "CLIP embeddings are in sync with SQLite";
+      embedSub.className = "sub";
+      embedSub.textContent = "MPS";
+    }
+  }
+  const dedupBtn = document.getElementById("toolDedupBtn");
+  const dedupSub = document.getElementById("toolDedupSub");
+  if (dedupBtn && dedupSub) {
+    if (h.dedup_stale) {
+      dedupBtn.classList.add("needs-run");
+      dedupBtn.title = "Library changed since last duplicate scan";
+      dedupSub.className = "tool-badge-warn";
+      dedupSub.textContent = "stale";
+    } else {
+      dedupBtn.classList.remove("needs-run");
+      dedupBtn.title = "Duplicate scan is up to date";
+      dedupSub.className = "sub";
+      dedupSub.textContent = "pHash";
+    }
+  }
+  const vlmSub = document.getElementById("toolVlmSub");
+  if (vlmSub) {
+    const u = h.untagged || 0;
+    vlmSub.textContent = u > 0 ? `${u.toLocaleString()} untagged` : "MLX";
+  }
+  const tBtn = document.getElementById("toolsBtn");
+  if (tBtn && !tBtn.classList.contains("running-job")) {
+    if (embDiff > 0) {
+      tBtn.innerHTML = 'Tools <span class="tool-dot"></span>▾';
+      tBtn.title = `CLIP embeddings out of sync (${embDiff} item${embDiff === 1 ? "" : "s"})`;
+    } else {
+      tBtn.textContent = "Tools ▾";
+      tBtn.title = "";
+    }
+  }
+}
+
+const masonryState = { cols: [], heights: [], cards: [] };
+function getMasonryColCount() {
+  const w = (grid && grid.clientWidth) ? grid.clientWidth : window.innerWidth;
+  if (w <= 560) return 2;
+  if (w <= 880) return 3;
+  if (w <= 1220) return 4;
+  return 5;
+}
+function relayoutMasonryIfNeeded() {
+  const n = getMasonryColCount();
+  if (n === masonryState.cols.length || !masonryState.cards.length) return;
+  const saved = masonryState.cards.slice();
+  resetMasonry();
+  for (const entry of saved) {
+    let best = 0;
+    for (let i = 1; i < masonryState.heights.length; i++) {
+      if (masonryState.heights[i] < masonryState.heights[best]) best = i;
+    }
+    masonryState.cols[best].appendChild(entry.card);
+    masonryState.heights[best] += entry.weight;
+    masonryState.cards.push(entry);
+  }
+}
+function toggleSidebar(force) {
+  const sb = document.getElementById("sidebar");
+  if (!sb) return;
+  if (typeof force === "boolean") sb.classList.toggle("collapsed", !force);
+  else sb.classList.toggle("collapsed");
+  requestAnimationFrame(relayoutMasonryIfNeeded);
+}
+function resetMasonry() {
+  const n = getMasonryColCount();
+  grid.innerHTML = "";
+  masonryState.cols = [];
+  masonryState.heights = [];
+  masonryState.cards = [];
+  for (let i = 0; i < n; i++) {
+    const col = document.createElement("div");
+    col.className = "masonry-col";
+    grid.appendChild(col);
+    masonryState.cols.push(col);
+    masonryState.heights.push(0);
+  }
+}
+function appendToMasonry(card, item) {
+  if (!masonryState.cols.length) resetMasonry();
+  const ratio = (item && item.width && item.height) ? Math.min(2.5, Math.max(0.35, item.height / item.width)) : 1.0;
+  const weight = ratio + 0.28;
+  let best = 0;
+  for (let i = 1; i < masonryState.heights.length; i++) {
+    if (masonryState.heights[i] < masonryState.heights[best]) best = i;
+  }
+  masonryState.cols[best].appendChild(card);
+  masonryState.heights[best] += weight;
+  masonryState.cards.push({ card, weight });
+}
+let _masonryResizeTimer = null;
+window.addEventListener("resize", () => {
+  clearTimeout(_masonryResizeTimer);
+  _masonryResizeTimer = setTimeout(() => {
+    const n = getMasonryColCount();
+    if (n === masonryState.cols.length || !masonryState.cards.length) return;
+    const saved = masonryState.cards.slice();
+    resetMasonry();
+    for (const entry of saved) {
+      let best = 0;
+      for (let i = 1; i < masonryState.heights.length; i++) {
+        if (masonryState.heights[i] < masonryState.heights[best]) best = i;
+      }
+      masonryState.cols[best].appendChild(entry.card);
+      masonryState.heights[best] += entry.weight;
+      masonryState.cards.push(entry);
+    }
+  }, 150);
+});
 
 async function loadImages(reset=false) {
   if (!reset && (state.loading || (state.total > 0 && state.offset >= state.total))) return;
   const reqId = ++state.reqId;
   state.loading = true;
-  if (reset) { state.offset = 0; state.total = 0; state.items = []; grid.innerHTML = ""; }
+  if (reset) { state.offset = 0; state.total = 0; state.items = []; resetMasonry(); }
   moreBtn.textContent = "Loading...";
   try {
-    const params = new URLSearchParams({ q:state.q, mode:state.mode, folder:state.folder, subfolders:state.subfolders ? "1" : "0", tag:state.tag, similar_to:state.similarTo, min_sim:state.similarTo ? String(state.minSim) : "0", sort:state.sort, seed:state.seed ? String(state.seed) : "0", limit:state.limit, offset:state.offset });
+    const params = new URLSearchParams({
+      q:state.q, mode:state.mode, folder:state.folder, subfolders:state.subfolders ? "1" : "0",
+      tag:state.tag, similar_to:state.similarTo, min_sim:state.similarTo ? String(state.minSim) : "0",
+      color:state.color, color_tol:state.color ? String(state.colorTol) : "0.16",
+      chroma:state.chroma, lightness:state.lightness, aspect:state.aspect,
+      sort:state.sort, seed:state.seed ? String(state.seed) : "0", limit:state.limit, offset:state.offset
+    });
     const data = await (await fetch("/api/images?" + params)).json();
     if (reqId !== state.reqId) return;
     state.total = data.total;
@@ -2056,13 +3013,24 @@ async function loadImages(reset=false) {
         const dt = new Date(item.mtime * 1000).toLocaleDateString(undefined, { month:"short", day:"numeric" });
         subText = `${dt} · ${item.folder}`;
       }
-      c.innerHTML = `<img loading="lazy" src="/thumbs/${item.thumb_name}" alt="" />
+      const arStyle = (item.width && item.height) ? `style="aspect-ratio:${item.width}/${item.height};"` : "";
+      c.innerHTML = `<img loading="lazy" ${arStyle} src="/thumbs/${item.thumb_name}" alt="" />
         <div class="meta">
           <div class="title">${item.title || item.filename}</div>
           <div class="sub">${subText}</div>
         </div>`;
-      c.onclick = () => openModal(item, idx);
-      grid.appendChild(c);
+      c.dataset.relPath = item.rel_path;
+      c.dataset.idx = String(idx);
+      if (selectedPaths.has(item.rel_path)) c.classList.add("selected");
+      c.onclick = (e) => {
+        if (e.altKey || e.metaKey || e.ctrlKey || e.shiftKey) {
+          e.preventDefault();
+          toggleCardSelect(c, item.rel_path, idx, e.shiftKey);
+        } else {
+          openModal(item, idx);
+        }
+      };
+      appendToMasonry(c, item);
     }
     state.offset += data.items.length;
     const hasMore = data.items.length > 0 && state.offset < state.total;
@@ -2102,19 +3070,55 @@ function openModal(item, idx = -1) {
   document.getElementById("mTitle").textContent = item.title || item.filename;
   document.getElementById("mArtist").textContent = [item.artist, item.medium, item.era, item.width ? `${item.width}×${item.height}` : ""].filter(Boolean).join(" · ");
   document.getElementById("mDesc").textContent = item.description || "(not yet tagged)";
-  const mt = document.getElementById("mTags");
-  mt.innerHTML = "";
-  for (const k of (item.keywords || "").split(",").map(x=>x.trim()).filter(Boolean)) {
-    const b = document.createElement("button");
-    b.className = "chip"; b.textContent = k;
-    b.onclick = () => { closeModal(); state.tag = k; loadStats(); loadImages(true); };
-    mt.appendChild(b);
+  closeMetaEditor();
+  const mp = document.getElementById("mPalette");
+  if (mp) {
+    mp.innerHTML = "";
+    mp.style.display = "none";
+    try {
+      const pals = item.palette_json ? JSON.parse(item.palette_json) : [];
+      if (pals.length) {
+        mp.style.display = "flex";
+        const left = document.createElement("div");
+        left.style.cssText = "display:flex;align-items:center;gap:6px;";
+        const lbl = document.createElement("span");
+        lbl.className = "sub";
+        lbl.textContent = "Palette";
+        left.appendChild(lbl);
+        for (const sw of pals) {
+          const b = document.createElement("button");
+          b.className = "modal-swatch";
+          b.style.background = sw.hex;
+          b.title = `Filter by ${sw.hex} (OKLab L=${sw.L}, CIE xy=${sw.x},${sw.y}, ${Math.round(sw.w*100)}%)`;
+          b.onclick = () => { closeModal(); setColorFilter(sw.hex); };
+          left.appendChild(b);
+        }
+        mp.appendChild(left);
+        if (item.mean_L != null) {
+          const statEl = document.createElement("span");
+          statEl.className = "sub";
+          statEl.style.fontFamily = "ui-monospace, monospace";
+          statEl.style.fontSize = "10.5px";
+          statEl.textContent = `L* ${Math.round(item.mean_L * 100)} · C ${(item.mean_C||0).toFixed(2)} · edge ${(item.complexity||0).toFixed(2)}`;
+          mp.appendChild(statEl);
+        }
+      }
+    } catch (e) {}
   }
-  document.getElementById("mBucket").value = "";
-  const mg = document.getElementById("mGroup");
-  mg.innerHTML = '<option value="">Group...</option>'; mg.disabled = true;
-  const ms = document.getElementById("mSubfolder");
-  ms.innerHTML = '<option value="">Subgroup...</option>'; ms.disabled = true;
+  renderModalTags(item);
+  const addInp = document.getElementById("mAddTagInput");
+  if (addInp) addInp.value = "";
+  const mPickerEl = document.getElementById("mPicker");
+  const lastDest = getLastRefileDest();
+  if (lastDest && state.folderTree) {
+    applyPickerDest(mPickerEl, lastDest, state.folderTree);
+  } else {
+    document.getElementById("mBucket").value = "";
+    const mg = document.getElementById("mGroup");
+    mg.innerHTML = '<option value="">Group...</option>'; mg.disabled = true;
+    const ms = document.getElementById("mSubfolder");
+    ms.innerHTML = '<option value="">Subgroup...</option>'; ms.disabled = true;
+  }
   document.getElementById("mPostHint").textContent = "";
   document.getElementById("postMenu").classList.remove("open");
   document.getElementById("modal").classList.add("open");
@@ -2163,6 +3167,7 @@ async function refileFromModal() {
   btn.disabled = false; btn.textContent = "Move";
   if (r.ok) {
     const res = await r.json();
+    setLastRefileDest(dest);
     state.currentItem.rel_path = res.dst;
     document.getElementById("mPath").textContent = "Moved → " + res.dst;
     loadStats();
@@ -2184,6 +3189,9 @@ function toggleToolsMenu(e) {
   document.getElementById("toolIndexLbl").textContent = `Index ${scopeLbl}`;
   document.getElementById("toolHydrateLbl").textContent = state.folder ? `Hydrate & Index ${scopeLbl}` : "Hydrate & Index (pick folder)";
   document.getElementById("toolThumbsLbl").textContent = `Force Rebuild Thumbs (${scopeLbl})`;
+  document.getElementById("toolStampXmpLbl").textContent = `Stamp Folder XMP (${scopeLbl})`;
+  document.getElementById("toolRenameXmpLbl").textContent = `Rename Generic from XMP (${scopeLbl})`;
+  if (!m.classList.contains("open")) loadStats();
   m.classList.toggle("open");
 }
 document.addEventListener("click", () => {
@@ -2223,19 +3231,70 @@ async function postCurrentTo(target) {
     return;
   }
 
-  hint.textContent = "Copying image to clipboard...";
-  const r = await fetch("/api/copy_image", {
-    method: "POST",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({ rel_path: item.rel_path, thumb_name: item.thumb_name || "" }),
+  const pngUrl = "/api/image_png?" + new URLSearchParams({
+    rel_path: item.rel_path,
+    thumb_name: item.thumb_name || "",
   });
-  if (!r.ok) {
-    hint.textContent = "";
-    alert("Could not copy image: " + await r.text());
+
+  if (target === "share") {
+    hint.textContent = "Preparing PNG...";
+    const resp = await fetch(pngUrl);
+    if (!resp.ok) { hint.textContent = ""; alert("Could not load image: " + await resp.text()); return; }
+    const blob = await resp.blob();
+    const baseName = (item.filename || "image").replace(/\\.[^.]+$/, "") + ".png";
+    const file = new File([blob], baseName, { type: "image/png" });
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      try {
+        await navigator.share({ files: [file], title: caption || baseName, text: caption });
+        hint.textContent = "Shared ✓";
+        return;
+      } catch (e) {
+        if (e && e.name === "AbortError") { hint.textContent = ""; return; }
+      }
+    }
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = baseName;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    hint.textContent = "Downloaded PNG ✓";
     return;
   }
-  const res = await r.json();
-  const note = res.used_thumb ? " (cached preview)" : "";
+
+  hint.textContent = "Copying image to clipboard...";
+  let copiedLocal = false;
+  let usedThumb = false;
+  if (navigator.clipboard && window.ClipboardItem) {
+    try {
+      // Safari/iPadOS requires ClipboardItem to be passed synchronously in the click gesture with a Promise
+      const blobPromise = fetch(pngUrl).then(async r => {
+        if (!r.ok) throw new Error(await r.text());
+        usedThumb = r.headers.get("X-Used-Thumb") === "1";
+        return r.blob();
+      });
+      await navigator.clipboard.write([new ClipboardItem({ "image/png": blobPromise })]);
+      copiedLocal = true;
+    } catch (e) {
+      copiedLocal = false;
+    }
+  }
+
+  if (!copiedLocal) {
+    // Fallback to server-side macOS clipboard copy (when running locally on Mac)
+    const r = await fetch("/api/copy_image", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ rel_path: item.rel_path, thumb_name: item.thumb_name || "" }),
+    });
+    if (!r.ok) {
+      hint.textContent = "";
+      alert("Could not copy image: " + await r.text());
+      return;
+    }
+    const res = await r.json();
+    usedThumb = !!res.used_thumb;
+  }
+  const note = usedThumb ? " (cached preview)" : "";
 
   if (target === "copy_img") {
     hint.textContent = `Image copied to clipboard${note} — press ⌘V anywhere ✓`;
@@ -2276,6 +3335,30 @@ async function runTool(action, forceThumbs=false) {
   document.getElementById("toolShowLogBtn").style.display = "flex";
   openToolsModal();
 }
+async function restartServer() {
+  document.getElementById("toolsMenu").classList.remove("open");
+  const btn = document.getElementById("toolsBtn");
+  const r = await fetch("/api/tools/restart", { method: "POST" });
+  if (!r.ok) {
+    alert("Cannot restart: " + await r.text());
+    return;
+  }
+  btn.textContent = "Restarting...";
+  btn.className = "btn running-job";
+  // Wait briefly for shutdown, then poll until new server is up and reload
+  await new Promise(res => setTimeout(res, 600));
+  for (let i = 0; i < 40; i++) {
+    try {
+      const ping = await fetch("/api/stats", { cache: "no-store" });
+      if (ping.ok) { location.reload(); return; }
+    } catch (e) {}
+    await new Promise(res => setTimeout(res, 400));
+  }
+  btn.textContent = "Tools ▾";
+  btn.className = "btn sec";
+  alert("Server took too long to come back — try reloading manually.");
+}
+
 async function pollToolStatus() {
   clearTimeout(_toolPollTimer);
   const r = await fetch("/api/tools/status");
@@ -2292,13 +3375,13 @@ async function pollToolStatus() {
   pre.scrollTop = pre.scrollHeight;
   if (s.running) {
     btn.textContent = "Tools ●";
-    btn.className = "btn";
+    btn.className = "btn running-job";
     badge.textContent = `Running (since ${s.started_at})`;
     badge.style.color = "#6ea8fe";
     _toolPollTimer = setTimeout(pollToolStatus, 700);
   } else {
-    btn.textContent = "Tools ▾";
     btn.className = "btn sec";
+    updateToolHealthUI(state.toolHealth || {});
     if (s.rc === 0) {
       badge.textContent = `Done ✓ (${s.finished_at})`;
       badge.style.color = "#7ee787";
@@ -2326,9 +3409,21 @@ document.addEventListener("keydown", e => {
   const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
 
   if (e.key === "Escape") {
+    e.preventDefault();
+    const tm = document.getElementById("toolsMenu");
+    const pm = document.getElementById("postMenu");
+    if (tm && tm.classList.contains("open")) { tm.classList.remove("open"); return; }
+    if (pm && pm.classList.contains("open")) { pm.classList.remove("open"); return; }
     if (toolsOpen) { closeToolsModal(); return; }
     if (helpOpen) { toggleHelp(false); return; }
-    if (modalOpen) { closeModal(); return; }
+    if (modalOpen) {
+      const eb = document.getElementById("mEditBox");
+      if (eb && eb.style.display !== "none") { closeMetaEditor(); return; }
+      if (typing) e.target.blur();
+      closeModal();
+      return;
+    }
+    if (selectedPaths.size > 0 && !typing) { clearSelection(); return; }
     if (typing) { e.target.blur(); return; }
     return;
   }
@@ -2341,22 +3436,34 @@ document.addEventListener("keydown", e => {
     const k = e.key.toLowerCase();
     if (e.key === "ArrowLeft" || k === "h") { e.preventDefault(); stepModal(-1); }
     else if (e.key === "ArrowRight" || k === "l") { e.preventDefault(); stepModal(1); }
+    else if (k === "e" && state.currentItem) { e.preventDefault(); openMetaEditor(); }
+    else if (k === "t" && state.currentItem) { e.preventDefault(); const inp = document.getElementById("mAddTagInput"); if (inp) { inp.focus(); inp.select(); } }
+    else if (k === "r" && state.currentItem) { e.preventDefault(); renameCurrentItem(); }
+    else if (k === "a" && state.currentItem) { e.preventDefault(); autoRenameCurrentItem(); }
+    else if (k === "v" && state.currentItem) { e.preventDefault(); retagCurrentItem(); }
+    else if (k === "c" && state.currentItem) { e.preventDefault(); copyCurrentPath(); }
     else if (k === "f" && state.currentItem) { e.preventDefault(); revealInFinder(state.currentItem.rel_path); }
     else if (k === "m" && state.currentItem) { e.preventDefault(); moreLikeThis(); }
     return;
   }
 
   if (e.key === "/") { e.preventDefault(); const qEl = document.getElementById("q"); qEl.focus(); qEl.select(); return; }
+  if (e.key === "[") { e.preventDefault(); toggleSidebar(); return; }
   if (e.key === "1") { switchTab("gallery"); return; }
   if (e.key === "2") { switchTab("explore"); return; }
   if (e.key === "3") { switchTab("inbox"); return; }
-  if (e.key === "4") { switchTab("misfiled"); return; }
-  if (e.key === "5") { switchTab("dups"); return; }
+  if (e.key === "4") { switchTab("dups"); return; }
+
+  const k = e.key.toLowerCase();
+  if (k === "b" && (activeTab === "gallery" || activeTab === "inbox" || activeTab === "dups")) {
+    e.preventDefault(); brainstormBtn.click(); return;
+  }
+  if (k === "r" && (activeTab === "inbox" || activeTab === "dups")) {
+    e.preventDefault(); document.getElementById("clearBtn").click(); return;
+  }
 
   if (activeTab === "gallery") {
-    const k = e.key.toLowerCase();
-    if (k === "b") { e.preventDefault(); brainstormBtn.click(); }
-    else if (k === "n") { e.preventDefault(); recentBtn.click(); }
+    if (k === "n") { e.preventDefault(); recentBtn.click(); }
     else if (k === "v") {
       e.preventDefault();
       const sel = document.getElementById("mode");
@@ -2374,6 +3481,335 @@ async function revealInFinder(relPath) {
   }
 }
 document.getElementById("mReveal").onclick = () => state.currentItem && revealInFinder(state.currentItem.rel_path);
+async function copyCurrentPath() {
+  if (!state.currentItem) return;
+  try {
+    await navigator.clipboard.writeText(state.currentItem.rel_path);
+    const hint = document.getElementById("mPostHint");
+    if (hint) hint.textContent = "Copied path: " + state.currentItem.rel_path + " ✓";
+  } catch (e) {
+    prompt("Copy relative path:", state.currentItem.rel_path);
+  }
+}
+
+function renderModalTags(item) {
+  const mt = document.getElementById("mTags");
+  if (!mt) return;
+  mt.innerHTML = "";
+  for (const k of (item.keywords || "").split(",").map(x => x.trim()).filter(Boolean)) {
+    const wrap = document.createElement("span");
+    wrap.className = "chip";
+    wrap.style.cssText = "display:inline-flex;align-items:center;gap:4px;padding:2px 6px 2px 9px;";
+    const txt = document.createElement("span");
+    txt.textContent = k;
+    txt.style.cursor = "pointer";
+    txt.onclick = () => { closeModal(); state.tag = k; loadStats(); loadImages(true); };
+    const x = document.createElement("span");
+    x.textContent = "×";
+    x.title = `Remove tag "${k}"`;
+    x.style.cssText = "cursor:pointer;opacity:.65;font-weight:700;padding:0 2px;";
+    x.onclick = (e) => { e.stopPropagation(); removeTagFromCurrent(k); };
+    wrap.appendChild(txt);
+    wrap.appendChild(x);
+    mt.appendChild(wrap);
+  }
+}
+
+function openMetaEditor() {
+  if (!state.currentItem) return;
+  const box = document.getElementById("mEditBox");
+  if (!box) return;
+  document.getElementById("mEditTitle").value = state.currentItem.title || "";
+  document.getElementById("mEditArtist").value = state.currentItem.artist || "";
+  document.getElementById("mEditDesc").value = state.currentItem.description || "";
+  box.style.display = "flex";
+  document.getElementById("mEditTitle").focus();
+}
+function closeMetaEditor() {
+  const box = document.getElementById("mEditBox");
+  if (box) box.style.display = "none";
+}
+async function saveMetaEditor() {
+  if (!state.currentItem) return;
+  const title = document.getElementById("mEditTitle").value.trim();
+  const artist = document.getElementById("mEditArtist").value.trim();
+  const description = document.getElementById("mEditDesc").value.trim();
+  const btn = document.getElementById("mSaveMetaBtn");
+  btn.disabled = true; btn.textContent = "Saving...";
+  const r = await fetch("/api/item/meta", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({ rel_path: state.currentItem.rel_path, title, artist, description }),
+  });
+  btn.disabled = false; btn.textContent = "Save Info";
+  if (r.ok) {
+    const res = await r.json();
+    state.currentItem.title = res.title;
+    state.currentItem.artist = res.artist;
+    state.currentItem.description = res.description;
+    document.getElementById("mTitle").textContent = res.title || state.currentItem.filename;
+    document.getElementById("mArtist").textContent = [res.artist, state.currentItem.medium, state.currentItem.era, state.currentItem.width ? `${state.currentItem.width}×${state.currentItem.height}` : ""].filter(Boolean).join(" · ");
+    document.getElementById("mDesc").textContent = res.description || "(not yet tagged)";
+    // Also update the card title in the masonry wall if visible
+    const cardEl = grid.querySelector(`.card[data-rel-path="${CSS.escape(state.currentItem.rel_path)}"]`);
+    if (cardEl) {
+      const tEl = cardEl.querySelector(".title");
+      if (tEl) tEl.textContent = res.title || state.currentItem.filename;
+    }
+    closeMetaEditor();
+    document.getElementById("mPostHint").textContent = "Saved title / artist / description to XMP ✓";
+  } else {
+    alert("Save failed: " + await r.text());
+  }
+}
+
+let _addingTag = false;
+async function addTagToCurrent() {
+  const inp = document.getElementById("mAddTagInput");
+  if (!inp || !state.currentItem || _addingTag) return;
+  const val = inp.value.trim();
+  if (!val) return;
+  _addingTag = true;
+  try {
+    const r = await fetch("/api/item/tags", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ rel_path: state.currentItem.rel_path, add_tag: val }),
+    });
+    if (r.ok) {
+      const res = await r.json();
+      state.currentItem.keywords = res.keywords;
+      inp.value = "";
+      renderModalTags(state.currentItem);
+      document.getElementById("mPostHint").textContent = `Added tag(s): ${val} ✓`;
+      loadStats();
+    } else {
+      alert("Add tag failed: " + await r.text());
+    }
+  } finally {
+    _addingTag = false;
+    inp.focus();
+  }
+}
+
+// --- Multi-select (Option / Cmd / Shift + Click) & Batch Actions ---
+const selectedPaths = new Set();
+let lastSelectedIdx = -1;
+function updateBatchBar() {
+  const bar = document.getElementById("batchBar");
+  const cnt = document.getElementById("batchCount");
+  if (!bar) return;
+  if (selectedPaths.size > 0) {
+    bar.style.display = "flex";
+    cnt.textContent = `${selectedPaths.size} selected`;
+  } else {
+    bar.style.display = "none";
+  }
+}
+function toggleCardSelect(cardEl, relPath, idx, isShift) {
+  if (isShift && lastSelectedIdx >= 0 && idx >= 0) {
+    const lo = Math.min(lastSelectedIdx, idx);
+    const hi = Math.max(lastSelectedIdx, idx);
+    for (let i = lo; i <= hi; i++) {
+      const it = state.items[i];
+      if (it) selectedPaths.add(it.rel_path);
+    }
+    for (const el of grid.querySelectorAll(".card")) {
+      el.classList.toggle("selected", selectedPaths.has(el.dataset.relPath));
+    }
+  } else {
+    if (selectedPaths.has(relPath)) {
+      selectedPaths.delete(relPath);
+      cardEl.classList.remove("selected");
+    } else {
+      selectedPaths.add(relPath);
+      cardEl.classList.add("selected");
+    }
+    lastSelectedIdx = idx;
+  }
+  updateBatchBar();
+}
+function clearSelection() {
+  selectedPaths.clear();
+  lastSelectedIdx = -1;
+  for (const el of grid.querySelectorAll(".card.selected")) el.classList.remove("selected");
+  updateBatchBar();
+}
+async function batchAddTag() {
+  const inp = document.getElementById("batchTagInput");
+  const val = (inp && inp.value || "").trim();
+  if (!val || selectedPaths.size === 0) return;
+  const btn = document.getElementById("batchTagBtn");
+  btn.disabled = true; btn.textContent = "Tagging...";
+  const r = await fetch("/api/batch/tags", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({ rel_paths: [...selectedPaths], add_tag: val }),
+  });
+  btn.disabled = false; btn.textContent = "+ Tag All";
+  if (r.ok) {
+    const res = await r.json();
+    // Update in-memory items so opening modal shows new tags right away
+    for (const it of state.items) {
+      if (selectedPaths.has(it.rel_path)) {
+        const cur = (it.keywords || "").split(",").map(x => x.trim().toLowerCase()).filter(Boolean);
+        for (const t of res.tags) if (!cur.includes(t)) cur.push(t);
+        it.keywords = cur.join(", ");
+      }
+    }
+    inp.value = "";
+    inp.focus();
+    document.getElementById("batchCount").textContent = `${selectedPaths.size} selected · tagged ✓`;
+    loadStats();
+  } else {
+    alert("Batch tag failed: " + await r.text());
+  }
+}
+async function batchMoveAll() {
+  const dest = resolvePickerDest(document.getElementById("batchPicker"));
+  if (!dest || selectedPaths.size === 0) return;
+  const btn = document.getElementById("batchMoveBtn");
+  btn.disabled = true; btn.textContent = "Moving...";
+  const r = await fetch("/api/batch/relocate", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({ rel_paths: [...selectedPaths], dest_folder: dest }),
+  });
+  btn.disabled = false; btn.textContent = "Move All";
+  if (r.ok) {
+    const res = await r.json();
+    setLastRefileDest(dest);
+    clearSelection();
+    loadStats();
+    loadImages(true);
+  } else {
+    alert("Batch move failed: " + await r.text());
+  }
+}
+
+async function removeTagFromCurrent(tag) {
+  if (!state.currentItem) return;
+  const r = await fetch("/api/item/tags", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({ rel_path: state.currentItem.rel_path, remove_tag: tag }),
+  });
+  if (r.ok) {
+    const res = await r.json();
+    state.currentItem.keywords = res.keywords;
+    renderModalTags(state.currentItem);
+    document.getElementById("mPostHint").textContent = `Removed tag "${tag}" ✓`;
+    loadStats();
+  }
+}
+
+async function renameCurrentItem() {
+  if (!state.currentItem) return;
+  const curName = state.currentItem.filename || state.currentItem.rel_path.split("/").pop();
+  const curStem = curName.replace(/\\.[^.]+$/, "");
+  const next = prompt("New filename (extension preserved automatically):", curStem);
+  if (!next || !next.trim() || next.trim() === curStem) return;
+  const btn = document.getElementById("mRenameBtn");
+  btn.disabled = true; btn.textContent = "Renaming...";
+  const r = await fetch("/api/item/rename", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({ rel_path: state.currentItem.rel_path, new_stem: next.trim() }),
+  });
+  btn.disabled = false; btn.textContent = "Rename";
+  if (r.ok) {
+    const res = await r.json();
+    state.currentItem.rel_path = res.rel_path;
+    state.currentItem.filename = res.filename;
+    document.getElementById("mPath").textContent = res.rel_path;
+    if (!state.currentItem.title) document.getElementById("mTitle").textContent = res.filename;
+    document.getElementById("mPostHint").textContent = `Renamed → ${res.filename} ✓`;
+    loadStats();
+  } else {
+    alert("Rename failed: " + await r.text());
+  }
+}
+
+function makeSlugFromMeta(item) {
+  const stop = new Set(["a","an","the","of","in","on","at","to","for","with","and","or","by","from","is","are","this","that"]);
+  let cand = (item.title || "").trim();
+  const artist = (item.artist || "").trim();
+  if (cand && artist && !cand.toLowerCase().includes(artist.toLowerCase()) && (artist.length + cand.length) < 48) {
+    cand = `${artist} ${cand}`;
+  }
+  if (!cand || cand.length < 3) {
+    let d = (item.description || "").trim().split(/[.!?\\n]/)[0].trim();
+    d = d.replace(/^(an?\\s+)?(image|photo|photograph|illustration|drawing|painting|picture|render|screenshot|diagram)\\s+(of|showing|depicting)\\s+/i, "");
+    cand = d;
+  }
+  if (!cand) return "";
+  const words = (cand.toLowerCase().match(/[a-z0-9]+/g) || []).slice(0, 6);
+  while (words.length > 2 && stop.has(words[words.length - 1])) words.pop();
+  return words.join("-").slice(0, 55).replace(/-+$/, "");
+}
+
+async function autoRenameCurrentItem() {
+  if (!state.currentItem) return;
+  const slug = makeSlugFromMeta(state.currentItem);
+  if (!slug) {
+    document.getElementById("mPostHint").textContent = "No title/description yet — press E to edit or V to tag first.";
+    return;
+  }
+  const btn = document.getElementById("mAutoRenameBtn");
+  btn.disabled = true; btn.textContent = "Renaming...";
+  const r = await fetch("/api/item/rename", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({ rel_path: state.currentItem.rel_path, new_stem: slug }),
+  });
+  btn.disabled = false; btn.innerHTML = 'Auto-Rename<span class="kbd-mini">A</span>';
+  if (r.ok) {
+    const res = await r.json();
+    const oldRel = state.currentItem.rel_path;
+    state.currentItem.rel_path = res.rel_path;
+    state.currentItem.filename = res.filename;
+    document.getElementById("mPath").textContent = res.rel_path;
+    const cardEl = grid.querySelector(`.card[data-rel-path="${CSS.escape(oldRel)}"]`);
+    if (cardEl) cardEl.dataset.relPath = res.rel_path;
+    document.getElementById("mPostHint").textContent = `Auto-renamed → ${res.filename} ✓`;
+    loadStats();
+  } else {
+    alert("Auto-rename failed: " + await r.text());
+  }
+}
+
+async function retagCurrentItem() {
+  if (!state.currentItem) return;
+  const hint = prompt("Optional hint for the VLM (e.g. artist name, subject, or year) — leave blank for automatic:", "");
+  if (hint === null) return;
+  const btn = document.getElementById("mRetagBtn");
+  btn.disabled = true; btn.textContent = "Tagging (VLM)...";
+  document.getElementById("mPostHint").textContent = "Running local Qwen2.5-VL (~5–8s)...";
+  const r = await fetch("/api/item/retag", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({ rel_path: state.currentItem.rel_path, hint: hint.trim() }),
+  });
+  btn.disabled = false; btn.textContent = "Re-tag (VLM)";
+  if (r.ok) {
+    const res = await r.json();
+    state.currentItem.artist = res.artist;
+    state.currentItem.title = res.title;
+    state.currentItem.description = res.description;
+    state.currentItem.medium = res.medium;
+    state.currentItem.era = res.era;
+    state.currentItem.keywords = res.keywords;
+    document.getElementById("mTitle").textContent = res.title || state.currentItem.filename;
+    document.getElementById("mArtist").textContent = [res.artist, res.medium, res.era, state.currentItem.width ? `${state.currentItem.width}×${state.currentItem.height}` : ""].filter(Boolean).join(" · ");
+    document.getElementById("mDesc").textContent = res.description || "(not yet tagged)";
+    renderModalTags(state.currentItem);
+    document.getElementById("mPostHint").textContent = "Re-tagged with Qwen2.5-VL & written to XMP ✓";
+    loadStats();
+  } else {
+    document.getElementById("mPostHint").textContent = "";
+    alert("Re-tag failed: " + await r.text());
+  }
+}
 
 let activeTab = "gallery";
 function onFilterChange() {
@@ -2412,36 +3848,197 @@ document.getElementById("folder").addEventListener("change", e => { state.folder
 document.getElementById("subfolders").addEventListener("change", e => { state.subfolders = e.target.checked; onFilterChange(); });
 document.getElementById("tagFilter").addEventListener("input", e => { state.tagFilter = e.target.value; renderTags(); });
 document.getElementById("tagSort").addEventListener("change", e => { state.tagSort = e.target.value; renderTags(); });
+const sortModeEl = document.getElementById("sortMode");
+const stratifiedBtn = document.getElementById("stratifiedBtn");
+if (sortModeEl) {
+  sortModeEl.addEventListener("change", e => {
+    state.sort = e.target.value;
+    state.seed = 0;
+    syncBrainstormBtn();
+    switchTab("gallery");
+    window.scrollTo({ top: 0, behavior: "smooth" });
+    loadImages(true);
+  });
+}
 const recentBtn = document.getElementById("recentBtn");
 recentBtn.onclick = () => {
   state.sort = state.sort === "recent" ? "" : "recent";
-  if (state.sort === "recent") {
-    state.seed = 0;
-    brainstormBtn.className = "btn sec"; brainstormBtn.textContent = "Brainstorm";
-    recentBtn.className = "btn"; recentBtn.textContent = "Recent ↓";
-  } else {
-    recentBtn.className = "btn sec"; recentBtn.textContent = "Recent";
-  }
+  if (sortModeEl) sortModeEl.value = state.sort;
+  if (state.sort === "recent") state.seed = 0;
+  syncBrainstormBtn();
   switchTab("gallery");
   window.scrollTo({ top: 0, behavior: "smooth" });
   loadImages(true);
 };
 const brainstormBtn = document.getElementById("brainstormBtn");
+function syncBrainstormBtn() {
+  const isUniform =
+    (activeTab === "gallery" && state.seed > 0 && state.sort !== "stratified") ||
+    (activeTab === "inbox" && inboxState.seed > 0) ||
+    (activeTab === "dups" && dupsState.seed > 0);
+  const isStrat = activeTab === "gallery" && state.seed > 0 && state.sort === "stratified";
+  brainstormBtn.className = isUniform ? "btn" : "btn sec";
+  brainstormBtn.textContent = isUniform ? "Brainstorm ↻" : "Brainstorm";
+  if (stratifiedBtn) {
+    stratifiedBtn.className = isStrat ? "btn" : "btn sec";
+    stratifiedBtn.textContent = isStrat ? "Stratified ↻" : "Stratified";
+  }
+}
+if (stratifiedBtn) {
+  stratifiedBtn.onclick = () => {
+    state.sort = "stratified";
+    if (sortModeEl) sortModeEl.value = "";
+    state.seed = Math.floor(Math.random() * 2147483646) + 1;
+    syncBrainstormBtn();
+    switchTab("gallery");
+    window.scrollTo({ top: 0, behavior: "smooth" });
+    loadImages(true);
+  };
+}
 brainstormBtn.onclick = () => {
+  const newSeed = Math.floor(Math.random() * 2147483646) + 1;
+  if (activeTab === "inbox") {
+    inboxState.seed = newSeed;
+    syncBrainstormBtn();
+    window.scrollTo({ top: 0, behavior: "smooth" });
+    loadInbox(true);
+    return;
+  }
+  if (activeTab === "dups") {
+    dupsState.seed = newSeed;
+    syncBrainstormBtn();
+    window.scrollTo({ top: 0, behavior: "smooth" });
+    loadDups(true);
+    return;
+  }
+  if (activeTab === "explore") {
+    exploreStart();
+    return;
+  }
   state.sort = "";
-  recentBtn.className = "btn sec"; recentBtn.textContent = "Recent";
-  state.seed = Math.floor(Math.random() * 2147483646) + 1;
-  brainstormBtn.className = "btn";
-  brainstormBtn.textContent = "Brainstorm ↻";
-  switchTab("gallery");
+  if (sortModeEl) sortModeEl.value = "";
+  state.seed = newSeed;
+  syncBrainstormBtn();
   window.scrollTo({ top: 0, behavior: "smooth" });
   loadImages(true);
 };
+
+// --- Perceptual & OKLab Color Controls ---
+function hslToHex(h, s, l) {
+  const a = s * Math.min(l, 1 - l);
+  const f = n => {
+    const k = (n + h / 30) % 12;
+    const c = l - a * Math.max(Math.min(k - 3, 9 - k, 1), -1);
+    return Math.round(255 * c).toString(16).padStart(2, "0");
+  };
+  return `#${f(0)}${f(8)}${f(4)}`;
+}
+function initColorCanvas() {
+  const cv = document.getElementById("colorCanvas");
+  if (!cv) return;
+  const ctx = cv.getContext("2d");
+  const W = cv.width, H = cv.height;
+  for (let x = 0; x < W; x++) {
+    const hue = (x / W) * 360;
+    const grad = ctx.createLinearGradient(0, 0, 0, H);
+    grad.addColorStop(0.0, `hsl(${hue}, 88%, 85%)`);
+    grad.addColorStop(0.5, `hsl(${hue}, 88%, 50%)`);
+    grad.addColorStop(1.0, `hsl(${hue}, 82%, 16%)`);
+    ctx.fillStyle = grad;
+    ctx.fillRect(x, 0, 1, H);
+  }
+  let dragging = false;
+  const pickAt = (ev) => {
+    const rect = cv.getBoundingClientRect();
+    const rx = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+    const ry = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
+    const hue = rx * 360;
+    const light = 0.85 - ry * 0.69;
+    const hex = hslToHex(hue, 0.86, light);
+    const ch = document.getElementById("colorCrosshair");
+    if (ch) { ch.style.display = "block"; ch.style.left = (rx * 100) + "%"; ch.style.top = (ry * 100) + "%"; }
+    setColorFilter(hex);
+  };
+  cv.addEventListener("pointerdown", e => { dragging = true; cv.setPointerCapture(e.pointerId); pickAt(e); });
+  cv.addEventListener("pointermove", e => { if (dragging) pickAt(e); });
+  cv.addEventListener("pointerup", () => { dragging = false; });
+}
+let _colorTimer = null;
+function setColorFilter(hex) {
+  state.color = hex;
+  const badge = document.getElementById("colorActiveBadge");
+  const dot = document.getElementById("colorActiveDot");
+  const tolRow = document.getElementById("colorTolRow");
+  const nat = document.getElementById("colorNative");
+  if (badge) badge.style.display = "inline-flex";
+  if (dot) dot.style.background = hex;
+  if (tolRow) tolRow.style.display = "flex";
+  if (nat) nat.value = hex;
+  clearTimeout(_colorTimer);
+  _colorTimer = setTimeout(() => { switchTab("gallery"); loadImages(true); }, 80);
+}
+function clearColorFilter() {
+  state.color = "";
+  const badge = document.getElementById("colorActiveBadge");
+  const tolRow = document.getElementById("colorTolRow");
+  const ch = document.getElementById("colorCrosshair");
+  if (badge) badge.style.display = "none";
+  if (tolRow) tolRow.style.display = "none";
+  if (ch) ch.style.display = "none";
+  onFilterChange();
+}
+const colorTolSlider = document.getElementById("colorTolSlider");
+if (colorTolSlider) {
+  colorTolSlider.addEventListener("input", e => {
+    state.colorTol = parseFloat(e.target.value);
+    document.getElementById("colorTolVal").textContent = state.colorTol.toFixed(2);
+    clearTimeout(_colorTimer);
+    _colorTimer = setTimeout(() => loadImages(true), 100);
+  });
+}
+function setPerceptualPill(kind, val) {
+  state[kind] = val;
+  const map = { chroma: "chromaPills", lightness: "lightnessPills", aspect: "aspectPills" };
+  const row = document.getElementById(map[kind]);
+  if (row) {
+    for (const b of row.querySelectorAll(".pill-btn")) {
+      b.classList.toggle("active", b.dataset.val === val);
+    }
+  }
+  switchTab("gallery");
+  loadImages(true);
+}
+initColorCanvas();
+
 document.getElementById("clearBtn").onclick = () => {
-  state.q = ""; state.folder = ""; state.subfolders = false; state.tag = ""; state.tagFilter = ""; state.similarTo = ""; state.similarLabel = ""; state.sort = ""; state.seed = 0;
-  recentBtn.className = "btn sec"; recentBtn.textContent = "Recent";
+  if (activeTab === "inbox") {
+    inboxState.seed = 0;
+    syncBrainstormBtn();
+    loadInbox(true);
+    return;
+  }
+  if (activeTab === "dups") {
+    dupsState.seed = 0;
+    syncBrainstormBtn();
+    loadDups(true);
+    return;
+  }
+  state.q = ""; state.folder = ""; state.subfolders = false; state.tag = ""; state.tagFilter = "";
+  state.similarTo = ""; state.similarLabel = ""; state.sort = ""; state.seed = 0;
+  state.color = ""; state.chroma = ""; state.lightness = ""; state.aspect = "";
+  if (sortModeEl) sortModeEl.value = "";
+  const badge = document.getElementById("colorActiveBadge");
+  const tolRow = document.getElementById("colorTolRow");
+  const ch = document.getElementById("colorCrosshair");
+  if (badge) badge.style.display = "none";
+  if (tolRow) tolRow.style.display = "none";
+  if (ch) ch.style.display = "none";
+  for (const id of ["chromaPills", "lightnessPills", "aspectPills"]) {
+    const row = document.getElementById(id);
+    if (row) for (const b of row.querySelectorAll(".pill-btn")) b.classList.toggle("active", b.dataset.val === "");
+  }
   updateSimBar();
-  brainstormBtn.className = "btn sec"; brainstormBtn.textContent = "Brainstorm";
+  syncBrainstormBtn();
   document.getElementById("q").value = ""; document.getElementById("folder").value = ""; document.getElementById("subfolders").checked = false; document.getElementById("tagFilter").value = "";
   renderTags(); onFilterChange();
 };
@@ -2453,9 +4050,8 @@ const infiniteScrollObserver = new IntersectionObserver(entries => {
 }, { rootMargin: "800px 0px" });
 infiniteScrollObserver.observe(moreBtn);
 
-let inboxState = { offset: 0, limit: 12, total: 0, folderTree: {} };
-let misfiledState = { offset: 0, limit: 20, total: 0, folderTree: {} };
-let dupsState = { offset: 0, limit: 20, total: 0 };
+let inboxState = { offset: 0, limit: 12, total: 0, seed: 0, folderTree: {} };
+let dupsState = { offset: 0, limit: 20, total: 0, seed: 0 };
 
 function buildBucketOptions(tree) {
   return '<option value="">Bucket...</option>' + Object.keys(tree).sort().map(b => `<option value="${b}">${b}</option>`).join("");
@@ -2520,26 +4116,57 @@ function resolvePickerDest(container) {
   if (sels.length < 3) return "";
   return sels[2].value || sels[1].value || sels[0].value || "";
 }
+function getLastRefileDest() {
+  try { return localStorage.getItem("pictures_last_refile_dest") || ""; } catch (e) { return ""; }
+}
+function setLastRefileDest(dest) {
+  if (!dest) return;
+  try { localStorage.setItem("pictures_last_refile_dest", dest); } catch (e) {}
+}
+function clearLastRefileDest() {
+  try { localStorage.removeItem("pictures_last_refile_dest"); } catch (e) {}
+}
+function applyPickerDest(container, dest, tree) {
+  if (!container || !dest || !tree) return;
+  const sels = container.querySelectorAll("select");
+  if (sels.length < 3) return;
+  const parts = dest.split("/");
+  if (!parts[0] || !tree[parts[0]]) return;
+  sels[0].value = parts[0];
+  onPickerL1(sels[0], tree);
+  if (parts.length >= 2) {
+    const l2 = parts[0] + "/" + parts[1];
+    if ([...sels[1].options].some(o => o.value === l2)) {
+      sels[1].value = l2;
+      onPickerL2(sels[1], tree);
+    }
+  }
+  if (parts.length >= 3) {
+    const l3 = parts[0] + "/" + parts[1] + "/" + parts[2];
+    if ([...sels[2].options].some(o => o.value === l3)) {
+      sels[2].value = l3;
+    }
+  }
+}
 function switchTab(tab) {
   activeTab = tab;
   document.getElementById("galleryView").style.display = tab === "gallery" ? "block" : "none";
   document.getElementById("exploreView").style.display = tab === "explore" ? "block" : "none";
-  document.getElementById("tagsWrap").style.display = (tab === "gallery" || tab === "explore") ? "flex" : "none";
   document.getElementById("inboxView").style.display = tab === "inbox" ? "block" : "none";
-  document.getElementById("misfiledView").style.display = tab === "misfiled" ? "block" : "none";
   document.getElementById("dupsView").style.display = tab === "dups" ? "block" : "none";
+  const sb = document.getElementById("sidebar");
+  if (sb) sb.style.display = (tab === "gallery" || tab === "explore") ? "" : "none";
   document.getElementById("tabGallery").className = tab === "gallery" ? "btn" : "btn sec";
   document.getElementById("tabExplore").className = tab === "explore" ? "btn" : "btn sec";
   document.getElementById("tabInbox").className = tab === "inbox" ? "btn" : "btn sec";
-  document.getElementById("tabMisfiled").className = tab === "misfiled" ? "btn" : "btn sec";
   document.getElementById("tabDups").className = tab === "dups" ? "btn" : "btn sec";
   if (tab === "explore") {
     const curKey = JSON.stringify({ q:state.q, mode:state.mode, folder:state.folder, subfolders:state.subfolders, tag:state.tag, similar_to:state.similarTo, min_sim:state.minSim });
     if (!exploreState.sessionId || exploreState.scopeKey !== curKey) exploreStart();
   }
   if (tab === "inbox" && document.getElementById("inboxList").children.length === 0) loadInbox(true);
-  if (tab === "misfiled" && document.getElementById("misfiledList").children.length === 0) loadMisfiled(true);
   if (tab === "dups" && document.getElementById("dupsList").children.length === 0) loadDups(true);
+  syncBrainstormBtn();
 }
 
 let exploreState = { sessionId: null, scopeKey: "", busy: false, left: null, right: null, step: 0, poolSize: 0 };
@@ -2662,18 +4289,19 @@ async function exploreToGallery() {
   if (!r.ok) return;
   const data = await r.json();
   switchTab("gallery");
-  grid.innerHTML = "";
+  resetMasonry();
   stat.innerHTML = `2AFC Explore matches (${data.total} after ${data.steps} steps) — click Reset to clear`;
   for (const item of data.items) {
     const c = document.createElement("div");
     c.className = "card";
-    c.innerHTML = `<img loading="lazy" src="/thumbs/${item.thumb_name}" alt="" />
+    const arStyle = (item.width && item.height) ? `style="aspect-ratio:${item.width}/${item.height};"` : "";
+    c.innerHTML = `<img loading="lazy" ${arStyle} src="/thumbs/${item.thumb_name}" alt="" />
       <div class="meta">
         <div class="title">${item.title || item.filename}</div>
         <div class="sub">${item.folder} · sim ${item.sim}</div>
       </div>`;
     c.onclick = () => openModal(item);
-    grid.appendChild(c);
+    appendToMasonry(c, item);
   }
   state.reqId++;
   state.loading = false;
@@ -2773,13 +4401,37 @@ document.addEventListener("keydown", e => {
   else if (k === "g") { e.preventDefault(); exploreToGallery(); }
 });
 
+function updateDupsIgnoredBtn(cnt) {
+  const rb = document.getElementById("dupsResetIgnoredBtn");
+  const rf = document.getElementById("dupsRefreshBtn");
+  if (!rb) return;
+  if (cnt > 0) {
+    rb.style.display = "inline-block";
+    rb.textContent = `Reset Ignored (${cnt})`;
+    if (rf) rf.style.marginLeft = "0";
+  } else {
+    rb.style.display = "none";
+    if (rf) rf.style.marginLeft = "auto";
+  }
+}
+
+async function resetIgnoredDups() {
+  if (!confirm("Reset all 'Not Duplicates' pairs so they can be reviewed again?")) return;
+  const r = await fetch("/api/duplicates/ignore/reset", { method: "POST" });
+  if (r.ok) {
+    updateDupsIgnoredBtn(0);
+    loadDups(true);
+  }
+}
+
 async function loadDups(reset=false) {
   const list = document.getElementById("dupsList");
   const st = document.getElementById("dupsStat");
   if (reset) { dupsState.offset = 0; list.innerHTML = ""; }
   st.textContent = "Loading near-duplicate clusters...";
-  const data = await (await fetch(`/api/duplicates?limit=${dupsState.limit}&offset=${dupsState.offset}`)).json();
+  const data = await (await fetch(`/api/duplicates?limit=${dupsState.limit}&offset=${dupsState.offset}&seed=${dupsState.seed || 0}`)).json();
   dupsState.total = data.total;
+  updateDupsIgnoredBtn(data.ignored_pairs || 0);
   st.textContent = `${data.total} near-duplicate clusters remaining (showing ${Math.min(dupsState.offset + data.clusters.length, data.total)})`;
 
   for (const c of data.clusters) {
@@ -2796,8 +4448,31 @@ async function loadDups(reset=false) {
     const skipBtn = document.createElement("button");
     skipBtn.className = "btn sec";
     skipBtn.style.cssText = "padding:4px 10px;font-size:11.5px;";
-    skipBtn.textContent = "Keep Remaining (Dismiss)";
-    skipBtn.addEventListener("click", () => card.remove());
+    skipBtn.textContent = "Not Duplicates (Keep All)";
+    skipBtn.addEventListener("click", async () => {
+      const paths = [...gridEl.querySelectorAll(".dup-tile")].map(t => t.dataset.relPath).filter(Boolean);
+      if (paths.length < 2) { card.remove(); return; }
+      skipBtn.disabled = true;
+      skipBtn.textContent = "Saving...";
+      const r = await fetch("/api/duplicates/ignore", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({ paths }),
+      });
+      if (r.ok) {
+        const res = await r.json();
+        updateDupsIgnoredBtn(res.ignored_pairs || 0);
+        dupsState.offset = Math.max(0, dupsState.offset - 1);
+        dupsState.total = Math.max(0, dupsState.total - 1);
+        st.textContent = `${dupsState.total} near-duplicate clusters remaining (showing ${Math.min(dupsState.offset, dupsState.total)})`;
+        card.style.opacity = "0.4";
+        card.innerHTML = `<div style="font-size:12.5px;color:#8ec5ff;">Marked <b>Not Duplicates</b> (kept all ${paths.length} — won't show again)</div>`;
+      } else {
+        alert("Failed to ignore: " + await r.text());
+        skipBtn.disabled = false;
+        skipBtn.textContent = "Not Duplicates (Keep All)";
+      }
+    });
     hdr.appendChild(info);
     hdr.appendChild(skipBtn);
     card.appendChild(hdr);
@@ -2809,6 +4484,7 @@ async function loadDups(reset=false) {
     c.items.forEach((it, idx) => {
       const tile = document.createElement("div");
       tile.className = "dup-tile";
+      tile.dataset.relPath = it.rel_path;
       tile.style.cssText = `background:#14171d;border:1px solid ${idx===0?'#3b6b4b':'var(--border)'};border-radius:8px;padding:8px;display:flex;flex-direction:column;gap:5px;`;
 
       const img = document.createElement("img");
@@ -2848,6 +4524,9 @@ async function loadDups(reset=false) {
         if (r.ok) {
           tile.remove();
           if (gridEl.querySelectorAll(".dup-tile").length <= 1) {
+            dupsState.offset = Math.max(0, dupsState.offset - 1);
+            dupsState.total = Math.max(0, dupsState.total - 1);
+            st.textContent = `${dupsState.total} near-duplicate clusters remaining (showing ${Math.min(dupsState.offset, dupsState.total)})`;
             card.style.opacity = "0.4";
             card.innerHTML = `<div style="font-size:12.5px;color:#7ee787;">Cluster resolved (moved duplicate to <b>_Inbox/_Duplicates/</b>)</div>`;
           }
@@ -2874,6 +4553,9 @@ async function loadDups(reset=false) {
             body: JSON.stringify({ keep: it.rel_path, remove: [otherPath] }),
           });
           if (r.ok) {
+            dupsState.offset = Math.max(0, dupsState.offset - 1);
+            dupsState.total = Math.max(0, dupsState.total - 1);
+            st.textContent = `${dupsState.total} near-duplicate clusters remaining (showing ${Math.min(dupsState.offset, dupsState.total)})`;
             card.style.opacity = "0.4";
             card.innerHTML = `<div style="font-size:12.5px;color:#7ee787;">Kept <b>${it.rel_path}</b> · Moved other copy to <b>_Inbox/_Duplicates/</b></div>`;
           } else {
@@ -2895,120 +4577,73 @@ async function loadDups(reset=false) {
   document.getElementById("dupsMoreBtn").style.display = dupsState.offset < dupsState.total ? "block" : "none";
 }
 
-async function loadMisfiled(reset=false) {
-  const list = document.getElementById("misfiledList");
-  const st = document.getElementById("misfiledStat");
-  const scope = document.getElementById("misfiledScope").value;
-  if (reset) { misfiledState.offset = 0; list.innerHTML = ""; }
-  st.textContent = "Computing CLIP centroid margins...";
-  const data = await (await fetch(`/api/misfiled?scope=${scope}&limit=${misfiledState.limit}&offset=${misfiledState.offset}`)).json();
-  misfiledState.total = data.total;
-  misfiledState.folderTree = data.folder_tree || {};
-  st.textContent = `${data.total} likely outliers found (showing ${Math.min(misfiledState.offset + data.items.length, data.total)})`;
-  const bucketOpts = buildBucketOptions(misfiledState.folderTree);
-  for (const item of data.items) {
-    const row = document.createElement("div");
-    row.style.cssText = "display:grid;grid-template-columns:180px 1fr;gap:16px;background:var(--card);border:1px solid var(--border);border-radius:10px;padding:12px;align-items:start;";
-    const sugBtns = (item.suggestions || []).map(s =>
-      `<button class="btn" style="text-align:left;display:flex;justify-content:space-between;gap:8px;" onclick="relocateItem(this, ${JSON.stringify(item.rel_path).replace(/"/g,'&quot;')}, ${JSON.stringify(s.folder).replace(/"/g,'&quot;')})">
-        <span>Move → ${s.folder}</span><span style="opacity:.75">${s.score.toFixed(2)}</span>
-      </button>`
-    ).join("");
-    row.innerHTML = `
-      <div>
-        <img class="mf-thumb" src="/thumbs/${item.thumb_name}" title="Click to inspect full-res" style="width:100%;max-height:170px;object-fit:contain;border-radius:8px;background:#090b0e;cursor:pointer;" />
-        <div class="sub" style="margin-top:4px;white-space:normal;word-break:break-all;">${item.filename}</div>
-      </div>
-      <div style="display:flex;flex-direction:column;gap:7px;">
-        <div style="font-size:12.5px;">Currently in: <b style="color:#ffb86c">${item.current_folder}</b> <span class="sub">(fit ${item.current_score.toFixed(2)}, margin +${item.margin.toFixed(2)})</span></div>
-        ${sugBtns}
-        <div style="display:flex;gap:6px;margin-top:4px;flex-wrap:wrap;">
-          <select style="width:130px;" onchange="onPickerL1(this, misfiledState.folderTree)">${bucketOpts}</select>
-          <select style="width:155px;" onchange="onPickerL2(this, misfiledState.folderTree)" disabled><option value="">Group...</option></select>
-          <select style="flex:1;min-width:140px;" disabled><option value="">Subgroup...</option></select>
-          <button class="btn sec" onclick="const d=resolvePickerDest(this.parentElement); if(d) relocateItem(this, ${JSON.stringify(item.rel_path).replace(/"/g,'&quot;')}, d)">Move</button>
-          <button class="btn sec" onclick="revealInFinder(${JSON.stringify(item.rel_path).replace(/"/g,'&quot;')})">Show in Finder</button>
-          <button class="btn sec" onclick="this.closest('div[style*=grid-template-columns]').remove()">Keep where it is</button>
-        </div>
-      </div>`;
-    row.querySelector(".mf-thumb").onclick = () => openModal(item);
-    list.appendChild(row);
-  }
-  misfiledState.offset += data.items.length;
-  document.getElementById("misfiledMoreBtn").style.display = misfiledState.offset < misfiledState.total ? "block" : "none";
-}
-
-async function relocateItem(btn, relPath, destFolder) {
-  const card = btn.closest("div[style*='grid-template-columns']");
-  btn.disabled = true;
-  const r = await fetch("/api/relocate", {
-    method: "POST",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({ rel_path: relPath, dest_folder: destFolder }),
-  });
-  if (r.ok) {
-    const res = await r.json();
-    card.style.opacity = "0.4";
-    card.innerHTML = `<div style="grid-column:1/-1;font-size:13px;color:#7ee787;">Relocated <b>${relPath}</b> → <b>${res.dst}</b></div>`;
-  } else {
-    alert("Relocate failed: " + await r.text());
-    btn.disabled = false;
-  }
-}
-
 async function loadInbox(reset=false) {
   const list = document.getElementById("inboxList");
   const st = document.getElementById("inboxStat");
   if (reset) { inboxState.offset = 0; list.innerHTML = ""; }
   st.textContent = "Hydrating & scoring _Inbox batch with CLIP...";
-  const data = await (await fetch(`/api/inbox?limit=${inboxState.limit}&offset=${inboxState.offset}`)).json();
+  const data = await (await fetch(`/api/inbox?limit=${inboxState.limit}&offset=${inboxState.offset}&seed=${inboxState.seed || 0}`)).json();
   inboxState.total = data.total;
   inboxState.folderTree = data.folder_tree || {};
-  st.textContent = `${data.total} images waiting in _Inbox (showing ${Math.min(inboxState.offset + data.items.length, data.total)})`;
+  const nonBar = document.getElementById("inboxNonImgBar");
+  if (nonBar) {
+    const nt = data.non_image_total || 0;
+    if (nt > 0) {
+      const breakdown = (data.non_image_counts || []).map(([ext, cnt]) => `${ext} (${cnt})`).join(", ");
+      nonBar.style.display = "flex";
+      nonBar.innerHTML = `<span><b>${nt}</b> non-image file${nt === 1 ? "" : "s"} in <code>_Inbox</code> (not auto-filed): ${breakdown}</span>` +
+        `<button class="btn sec" style="margin-left:auto;padding:3px 9px;font-size:11.5px;" onclick="revealInFinder('_Inbox')">Show _Inbox in Finder</button>`;
+    } else {
+      nonBar.style.display = "none";
+    }
+  }
   const bucketOpts = buildBucketOptions(inboxState.folderTree);
   for (const item of data.items) {
     const row = document.createElement("div");
-    row.style.cssText = "display:grid;grid-template-columns:240px 1fr 260px;gap:16px;background:var(--card);border:1px solid var(--border);border-radius:10px;padding:12px;align-items:start;";
-    const sugBtns = (item.suggestions || []).map(s =>
-      `<button class="btn" style="text-align:left;display:flex;justify-content:space-between;gap:8px;" onclick="fileInboxItem(this, ${JSON.stringify(item.rel_path).replace(/"/g,'&quot;')}, ${JSON.stringify(s.folder).replace(/"/g,'&quot;')})">
-        <span>${s.folder}</span><span style="opacity:.75">${s.score.toFixed(2)}</span>
-      </button>`
-    ).join("");
-    const nbrHtml = (item.neighbors || []).map(n =>
-      `<div style="text-align:center;" title="${n.folder} (${n.sim})">
-        <img src="/thumbs/${n.thumb_name}" style="width:100%;height:78px;object-fit:cover;border-radius:6px;border:1px solid var(--border);" />
-        <div class="sub" style="font-size:10px;">${n.folder.split('/').slice(-1)[0]}</div>
-      </div>`
-    ).join("");
+    row.className = "inbox-card";
+    const relJson = JSON.stringify(item.rel_path).replace(/"/g, '&quot;');
+    const sugRows = (item.suggestions || []).map(s => {
+      const exHtml = (s.examples || []).map(ex =>
+        `<img class="inbox-ex-thumb" src="/thumbs/${ex.thumb_name}" title="${ex.rel_path} (sim ${ex.sim})" />`
+      ).join("");
+      const badge = s.via ? `<span class="inbox-badge">${s.via}</span>` : "";
+      const simNote = s.best_sim ? `fit ${s.score.toFixed(2)} · best match ${s.best_sim.toFixed(2)}` : `fit ${s.score.toFixed(2)}`;
+      return `<button class="inbox-sug" onclick="fileInboxItem(this, ${relJson}, ${JSON.stringify(s.folder).replace(/"/g,'&quot;')})">
+        <div class="inbox-ex-pair">${exHtml}</div>
+        <div style="min-width:0;">
+          <div style="font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${s.folder}${badge}</div>
+          <div class="sub" style="margin-top:2px;">${simNote}</div>
+        </div>
+        <span class="inbox-move-pill">Move →</span>
+      </button>`;
+    }).join("");
+    const parentSub = item.rel_path.split("/").slice(0, -1).join("/");
     row.innerHTML = `
       <div>
-        <img src="/raw/${encodeURI(item.rel_path)}" style="width:100%;max-height:220px;object-fit:contain;border-radius:8px;background:#090b0e;" />
-        <div class="sub" style="margin-top:6px;white-space:normal;word-break:break-all;">${item.filename}</div>
-        <div class="sub">${item.width ? item.width + '×' + item.height : ''}</div>
+        <img src="/raw/${encodeURI(item.rel_path)}" title="Click to open full-res in new tab" onclick="window.open('/raw/${encodeURI(item.rel_path)}','_blank')" style="width:100%;max-height:220px;object-fit:contain;border-radius:8px;background:#090b0e;cursor:pointer;" />
+        <div class="sub" style="margin-top:6px;white-space:normal;word-break:break-all;color:var(--text);">${item.filename}</div>
+        <div class="sub">${parentSub}${item.width ? ' · ' + item.width + '×' + item.height : ''}</div>
       </div>
-      <div style="display:flex;flex-direction:column;gap:8px;">
-        <div style="font-size:12px;color:var(--muted);font-weight:600;">TOP CLIP-SUGGESTED FOLDERS (click to move)</div>
-        ${sugBtns || '<div class="sub">No suggestions</div>'}
-        <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap;">
+      <div style="display:flex;flex-direction:column;gap:6px;">
+        ${sugRows || '<div class="sub">No suggestions</div>'}
+        <div style="display:flex;gap:6px;margin-top:4px;flex-wrap:wrap;align-items:center;">
           <select style="width:130px;" onchange="onPickerL1(this, inboxState.folderTree)">${bucketOpts}</select>
           <select style="width:155px;" onchange="onPickerL2(this, inboxState.folderTree)" disabled><option value="">Group...</option></select>
           <select style="flex:1;min-width:140px;" disabled><option value="">Subgroup...</option></select>
-          <button class="btn sec" onclick="const d=resolvePickerDest(this.parentElement); if(d) fileInboxItem(this, ${JSON.stringify(item.rel_path).replace(/"/g,'&quot;')}, d)">Move</button>
-          <button class="btn sec" style="color:#ff8080" onclick="fileInboxItem(this, ${JSON.stringify(item.rel_path).replace(/"/g,'&quot;')}, '_Inbox/_Trash')">Trash</button>
+          <button class="btn sec" onclick="const d=resolvePickerDest(this.parentElement); if(d) fileInboxItem(this, ${relJson}, d)">Move</button>
+          <button class="btn sec" onclick="revealInFinder(${relJson})">Finder</button>
+          <button class="btn sec" style="color:#ff8080" onclick="fileInboxItem(this, ${relJson}, '_Inbox/_Trash')">Trash</button>
         </div>
-      </div>
-      <div>
-        <div style="font-size:12px;color:var(--muted);font-weight:600;margin-bottom:6px;">CLOSEST VISUAL MATCHES</div>
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">${nbrHtml}</div>
       </div>`;
     list.appendChild(row);
   }
   inboxState.offset += data.items.length;
+  st.textContent = `${inboxState.total} images waiting in _Inbox (showing ${Math.min(inboxState.offset, inboxState.total)})`;
   document.getElementById("inboxMoreBtn").style.display = inboxState.offset < inboxState.total ? "block" : "none";
 }
 
 async function fileInboxItem(btn, relPath, destFolder) {
-  const card = btn.closest("div[style*='grid-template-columns']");
+  const card = btn.closest(".inbox-card");
   btn.disabled = true;
   const r = await fetch("/api/inbox/move", {
     method: "POST",
@@ -3017,8 +4652,13 @@ async function fileInboxItem(btn, relPath, destFolder) {
   });
   if (r.ok) {
     const res = await r.json();
-    card.style.opacity = "0.35";
+    inboxState.offset = Math.max(0, inboxState.offset - 1);
+    inboxState.total = Math.max(0, inboxState.total - 1);
+    const st = document.getElementById("inboxStat");
+    if (st) st.textContent = `${inboxState.total} images waiting in _Inbox (showing ${Math.min(inboxState.offset, inboxState.total)})`;
+    card.style.opacity = "0.4";
     card.innerHTML = `<div style="grid-column:1/-1;font-size:13px;color:#7ee787;"><b>${res.status || 'Moved'}</b>: ${relPath} → <b>${res.dst}</b></div>`;
+    if (destFolder !== "_Inbox/_Trash") loadStats();
   } else {
     alert("Move failed: " + await r.text());
     btn.disabled = false;
@@ -3033,7 +4673,7 @@ loadImages(true);
 """
 
 async def index(request: Request):
-    return HTMLResponse(HTML)
+    return HTMLResponse(HTML.replace("__SYNC_HOST__", cfg.sync_host))
 
 async def serve_favicon(request: Request):
     icon_p = TOOLS_DIR / "assets" / "app-icon.png"
@@ -3049,13 +4689,21 @@ app = Starlette(routes=[
     Route("/api/images", api_images),
     Route("/api/similar", api_similar),
     Route("/api/reveal", api_reveal, methods=["POST"]),
+    Route("/api/image_png", api_image_png),
     Route("/api/copy_image", api_copy_image, methods=["POST"]),
     Route("/api/inbox", api_inbox),
     Route("/api/inbox/move", api_inbox_move, methods=["POST"]),
-    Route("/api/misfiled", api_misfiled),
     Route("/api/relocate", api_relocate, methods=["POST"]),
+    Route("/api/item/tags", api_item_tags, methods=["POST"]),
+    Route("/api/item/meta", api_item_meta, methods=["POST"]),
+    Route("/api/item/rename", api_item_rename, methods=["POST"]),
+    Route("/api/item/retag", api_item_retag, methods=["POST"]),
+    Route("/api/batch/tags", api_batch_tags, methods=["POST"]),
+    Route("/api/batch/relocate", api_batch_relocate, methods=["POST"]),
     Route("/api/duplicates", api_duplicates),
     Route("/api/duplicates/resolve", api_duplicates_resolve, methods=["POST"]),
+    Route("/api/duplicates/ignore", api_duplicates_ignore, methods=["POST"]),
+    Route("/api/duplicates/ignore/reset", api_duplicates_ignore_reset, methods=["POST"]),
     Route("/api/explore/start", api_explore_start, methods=["POST"]),
     Route("/api/explore/step", api_explore_step, methods=["POST"]),
     Route("/api/explore/undo", api_explore_undo, methods=["POST"]),
@@ -3064,6 +4712,7 @@ app = Starlette(routes=[
     Route("/api/explore/save", api_explore_save, methods=["POST"]),
     Route("/api/tools/run", api_tools_run, methods=["POST"]),
     Route("/api/tools/status", api_tools_status),
+    Route("/api/tools/restart", api_tools_restart, methods=["POST"]),
     Route("/thumbs/{thumb_name}", serve_thumb),
     Route("/raw/{rel_path:path}", serve_raw),
 ])
@@ -3085,5 +4734,14 @@ if __name__ == "__main__":
     print(f"Serving Pictures gallery on IPv4+IPv6 port {cfg.port} (root: {ROOT}, index: {DB_PATH})")
     config = uvicorn.Config(app, log_level="warning")
     server = uvicorn.Server(config)
+    _UVICORN_SERVER = server
     import asyncio
     asyncio.run(server.serve(sockets=socks))
+    for s in socks:
+        try:
+            s.close()
+        except OSError:
+            pass
+    if _RESTART_REQUESTED:
+        print("Restarting gallery_server.py via os.execv...", flush=True)
+        os.execv(sys.executable, [sys.executable, *sys.argv])

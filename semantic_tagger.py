@@ -20,6 +20,7 @@ from pathlib import Path
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 
 from PIL import Image
+Image.MAX_IMAGE_PIXELS = 500_000_000
 import pillow_heif
 
 pillow_heif.register_heif_opener()

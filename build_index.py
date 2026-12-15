@@ -21,6 +21,7 @@ import sys
 from pathlib import Path
 
 from PIL import Image, ImageOps
+Image.MAX_IMAGE_PIXELS = 500_000_000
 import pillow_heif
 from config import cfg
 
@@ -146,11 +147,18 @@ def main():
 
     files = []
     for dp, dns, fns in os.walk(TARGET):
-        rel_dir = str(Path(dp).relative_to(ROOT))
+        rel_p = Path(dp).relative_to(ROOT)
+        rel_dir = "." if rel_p == Path(".") else str(rel_p)
+        if rel_p.parts and rel_p.parts[0] in cfg.skip_top:
+            dns[:] = []
+            continue
         if any(rel_dir == ex or rel_dir.startswith(ex + "/") for ex in EXCLUDE_PREFIXES):
             dns[:] = []
             continue
-        dns[:] = sorted(d for d in dns if not d.startswith("."))
+        dns[:] = sorted(
+            d for d in dns
+            if not d.startswith(".") and not (rel_p == Path(".") and d in cfg.skip_top)
+        )
         for fn in sorted(fns):
             if fn.startswith("."):
                 continue
@@ -232,15 +240,21 @@ def main():
               str(artist), str(title), str(desc), str(medium), str(era), kw_str, thumb_name))
         indexed += 1
 
-    # Prune deleted/renamed paths under TARGET_ARG (cloud-safe: keep placeholders that still exist on disk)
+    # Prune deleted/renamed (including case-only APFS renames) or newly-excluded paths under TARGET_ARG
     prefix = "" if TARGET_ARG in (".", "") else TARGET_ARG.rstrip("/") + "/"
     if prefix:
-        existing_in_db = [r[0] for r in conn.execute("SELECT rel_path FROM images WHERE rel_path LIKE ?", (prefix + "%",))]
+        existing_in_db = [r[0] for r in conn.execute("SELECT rel_path FROM images WHERE LOWER(rel_path) LIKE LOWER(?)", (prefix + "%",))]
     else:
         existing_in_db = [r[0] for r in conn.execute("SELECT rel_path FROM images")]
+    seen_rels_lower = {r.lower() for r in seen_rels}
     pruned = 0
     for old_rel in existing_in_db:
-        if old_rel not in seen_rels and not os.path.lexists(ROOT / old_rel):
+        if old_rel in seen_rels:
+            continue
+        top = old_rel.split("/", 1)[0]
+        is_excluded = (top in cfg.skip_top) or any(old_rel == ex or old_rel.startswith(ex + "/") for ex in EXCLUDE_PREFIXES)
+        is_case_rename = old_rel.lower() in seen_rels_lower
+        if is_excluded or is_case_rename or not os.path.lexists(ROOT / old_rel):
             conn.execute("DELETE FROM images WHERE rel_path = ?", (old_rel,))
             pruned += 1
 

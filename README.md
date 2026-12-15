@@ -1,31 +1,88 @@
-# `pictures-tools` — Visual Reference Library & 2AFC CLIP Explorer
+# `pictures-tools` — Visual Reference Library, Perceptual Browser & 2AFC CLIP Explorer
 
-Lightweight, taxonomy-agnostic local curation, CLIP visual search, deduplication, and 2AFC guided exploration toolkit for personal or research image libraries.
+A fast, taxonomy-agnostic local curation and exploration toolkit for personal or research image libraries (tested up to 25,000+ images). Works on any nested folder of images—folder trees, CLIP centroids, color palettes, and search adapt automatically to your directory hierarchy.
 
-## Quick Start (Any Image Folder)
+## Highlights
+- **Dark Masonry Browser** (`http://127.0.0.1:8765`) with stable shortest-column layout (zero scroll reshuffling), infinite scroll, and collapsible left sidebar (`[`).
+- **Dual Search:** Full-text SQLite FTS5 (`Keyword / Tag`) + 512-D **CLIP** natural-language visual search (`Visual (CLIP)`) + **More Like This** (`m`).
+- **OKLab Perceptual & Color Explorer:** Interactive 2D Hue × Lightness color canvas + OKLab $\Delta E$ tolerance slider, Chroma (`B&W / Color / Vivid`), Lightness key (`Dark / Mid / Light`), Aspect (`Wide / Square / Tall`), Complexity (`Minimal ↔ Dense`), and CLIP Centroid Typicality (`Prototypical ↔ Outliers`).
+- **2AFC Guided Explore (`2`):** Keyboard-driven paired comparison (`a` Left, `s` Neither, `d` Right, `z` Undo, `g` Show Matches) steering through 512-D CLIP space with 2D PCA trajectory analysis.
+- **Inbox / Auto-File (`3`):** Drops new images into `_Inbox/`, suggests top-4 destination folders with visual match thumbnails pulled from each candidate folder, and conforms/dedups/indexes on Move.
+- **CLIP-Gated Visual Deduplication (`4`):** Exact all-pairs 64-bit pHash scan with CLIP similarity gating and persistent **Not Duplicates (Keep All)** memory.
+- **Live Detail Curation & Multi-Select:** Inline Title/Artist/Description editing (`e`), `+ Tag` (`t`) / `×` tag removal, manual `Rename` (`r`), `Auto-Rename` from metadata (`a`), single-image local VLM `Re-tag` (`v`), and `Option`/`⌘`+Click multi-select for batch tagging & moving.
+- **Analysis Artifacts:** 12k × 12k 2D UMAP visual atlases (`clip_atlas.py`) and Mathematica / GraphML folder-centroid semantic networks (`export_centroid_graph.py`).
 
+---
+
+## Prerequisites
+
+1. **Python & [`uv`](https://docs.astral.sh/uv/):**
+   ```bash
+   # macOS / Linux
+   curl -LsSf https://astral.sh/uv/install.sh | sh
+   ```
+2. **Optional CLI tools** (recommended on macOS via Homebrew):
+   ```bash
+   brew install exiftool          # Required for writing XMP/IPTC tags, inline Edit/Tag, and VLM tagging
+   brew install openimageio ffmpeg poppler  # Optional: auto-proxy EXR/HDR, video, and PDF files in _Inbox
+   ```
+
+---
+
+## Quick Start (5 Minutes on Any Image Folder)
+
+### 1. Clone and install dependencies
 ```bash
-git clone git@github.com:ritmps/pictures-tools.git
+git clone https://github.com/ritmps/pictures-tools.git
 cd pictures-tools
-uv sync                       # or: uv sync --extra vlm  (Apple Silicon VLM tagging)
+uv sync
 ```
-
-Optional CLI dependencies: `exiftool` (`brew install exiftool`), plus `swiftc` if using macOS Google Drive FileProvider hydration (`hydrate.swift`).
-
-### Zero-Config Usage
-Run directly from any folder of images — folder trees, centroids, and search adapt automatically to your directory hierarchy:
-
+Optional extras:
 ```bash
-cd ~/MyImages
-uv run --project /path/to/pictures-tools python /path/to/pictures-tools/build_index.py .
-uv run --project /path/to/pictures-tools python /path/to/pictures-tools/embed_index.py
-uv run --project /path/to/pictures-tools python /path/to/pictures-tools/gallery_server.py
-# -> open http://127.0.0.1:8765
+uv sync --extra atlas          # Adds umap-learn for 2D UMAP visual atlases
+uv sync --extra vlm            # Adds mlx-vlm + pyexiftool for local Apple Silicon VLM tagging
+uv sync --extra hdr            # Adds opencv-python-headless for EXR/HDR tonemapping
 ```
+
+### 2. Index, embed, and launch on your image folder
+Point at any directory of images (e.g., `~/Pictures`):
+```bash
+cd ~/Pictures
+
+# 1. Build SQLite + FTS5 metadata index and 480px WebP thumbnails
+uv run --project /path/to/pictures-tools python /path/to/pictures-tools/build_index.py .
+
+# 2. Compute 512-D CLIP embeddings & per-folder centroids (uses Apple Silicon MPS / CUDA / CPU)
+uv run --project /path/to/pictures-tools python /path/to/pictures-tools/embed_index.py
+
+# 3. Compute OKLab dominant palettes, CIE xy, lightness, chroma & complexity (~15–30s)
+uv run --project /path/to/pictures-tools python /path/to/pictures-tools/perceptual_index.py
+
+# 4. (Optional) Scan for visual duplicates
+uv run --project /path/to/pictures-tools python /path/to/pictures-tools/dedup_scan.py
+
+# 5. Launch the local web gallery
+uv run --project /path/to/pictures-tools python /path/to/pictures-tools/gallery_server.py
+```
+Open **http://127.0.0.1:8765** in your browser. Press **`?`** anywhere for the full keyboard shortcut overlay.
+
+> **Tip:** All caches (`index.sqlite`, `thumbs/`, `embeddings.npz`, `folder_centroids.npz`, `perceptual.npz`, `duplicates.json`) are stored locally in `~/.cache/pictures-index/`—never inside your image folder, so cloud-synced folders (Google Drive, iCloud, Dropbox) stay clean.
+
+---
+
+## Everyday Workflow & Shortcuts
+
+- **Moving / Tagging / Renaming inside the browser:** Updates `index.sqlite`, FTS5, and embedded XMP/IPTC immediately. When CLIP embeddings drift out of sync, an **amber dot** appears on **`Tools ▾`**—click **Tools ▾ → Update CLIP Embeddings** at the end of a session to catch up in seconds.
+- **Adding new images:** Drop them into an `_Inbox/` subfolder inside your library root and open the **Inbox** tab (`3`). Run **Tools ▾ → Ingest & Clean `_Inbox`** first if you have mixed extensions (`.jpeg`, extensionless files), HDR/EXR/RAW/PSD/PDF masters, or video/audio files.
+- **Multi-select batch actions:** Hold **`Option` (or `⌘`) + Click** on Gallery cards (or **`Shift + Click`** for a range) to open the floating bottom bar for **+ Tag All** and **Move All**.
+- **Detail Modal shortcuts:** `←`/`→` step · `e` edit title/artist/description · `t` add tag · `r` rename · `a` auto-rename from metadata · `v` re-tag with local VLM · `m` More Like This · `c` copy path · `f` reveal in Finder · `Esc` close.
+- **Pane-reactive Brainstorm (`b`):** Shuffles the active Gallery selection (or try **Stratified** in the sidebar for balanced round-robin across folders), Inbox queue, or Duplicate clusters.
+
+---
 
 ## Configuration (`pictures-tools.json`)
 
-To point the tools at a custom root folder, cache directory, port, or exclusion list without `cd`ing around, copy [pictures-tools.example.json](pictures-tools.example.json) to `pictures-tools.json`:
+Copy [pictures-tools.example.json](pictures-tools.example.json) to `pictures-tools.json` to customize your library root, cache directory, excluded folders, or models without `cd`ing around:
 
 ```json
 {
@@ -34,8 +91,8 @@ To point the tools at a custom root folder, cache directory, port, or exclusion 
   "inbox_dir": "_Inbox",
   "log_dir": "_Tools/logs",
   "port": 8765,
-  "skip_top": ["_Tools", "_Inbox"],
-  "exclude_prefixes": ["Datasets/Calibration"],
+  "skip_top": ["_Tools", "_Inbox", "Archives", "Assets"],
+  "exclude_prefixes": [],
   "clip_model": "ViT-B-32",
   "clip_pretrained": "laion2b_s34b_b79k",
   "vlm_model": "mlx-community/Qwen2.5-VL-7B-Instruct-4bit"
@@ -45,32 +102,42 @@ To point the tools at a custom root folder, cache directory, port, or exclusion 
 **Config lookup order** (first found wins):
 1. `$PICTURES_TOOLS_CONFIG` environment variable
 2. `./pictures-tools.json` (current working directory)
-3. `<repo-or-tools-dir>/pictures-tools.json`
+3. `<repo-dir>/pictures-tools.json`
 4. `~/.config/pictures-tools/config.json`
 
-You can also override paths on the fly with `PICTURES_ROOT` and `PICTURES_CACHE` environment variables.
+You can also override paths on the fly with `PICTURES_ROOT` and `PICTURES_CACHE`.
 
-## Local Cache Layout (`cache_dir`)
-- `index.sqlite` — SQLite + FTS5 metadata index
-- `thumbs/` — 480px EXIF-transposed WebP thumbnails (transparent PNGs composited on white)
-- `embeddings.npz` — float16 CLIP (`ViT-B-32`) visual embeddings
-- `folder_centroids.npz` — normalized per-folder visual prototypes for auto-filing
-- `phashes.npz` & `duplicates.json` — 64-bit pHash cache and global duplicate clusters
+---
 
-## Core Scripts
-- `config.py` — Lightweight JSON/env config loader shared by all scripts.
-- `ingest_pipeline.py <subdir> [--dry-run] [--hydrate] [--tag] [--embed] [--dedup] [--all] [--force-thumbs]` — Unified post-dump meta-script: normalizes extensions (`.jpeg`/`.jpg.jpeg` → `.jpg`, lowercase), sniffs extensionless files (moving exact sibling dups → `_Inbox/_Duplicates/`, broken HTML/Safari `bplist` stubs → `_Inbox/_Broken/`), converts non-XMP `.bmp`/`.pict` → lossless `.png`, and optionally runs VLM tagging, indexing, CLIP embedding, and dedup.
-- `build_index.py <subdir> [--force-thumbs]` — Incrementally updates `index.sqlite` and EXIF-transposed WebP thumbnails.
-- `embed_index.py` — Computes CLIP visual embeddings (MPS / CUDA / CPU) and updates `folder_centroids.npz`.
-- `dedup_scan.py [--phash-max 4]` — Exact all-pairs 64-bit pHash scan across thumbnails (`duplicates.json`).
-- `semantic_tagger.py <subdir> [--sample N] [--apply] [--rename-generic]` — Runs `mlx-community/Qwen2.5-VL-7B-Instruct-4bit` locally on Apple Silicon to write lossless XMP/IPTC metadata and rename generic filenames.
-- `auto_filer.py <image_or_folder> [--top 3]` — Suggests top-3 target folders using blended CLIP centroid + kNN voting.
-- `audit_folder.py <subdir>` — Audits formats, resolutions, XMP/IPTC coverage, filename quality, and duplicates.
-- `hydrate.swift` — macOS helper (`swiftc -O hydrate.swift -o ~/.venvs/pictures-tools/bin/gdrive-hydrate`) for Google Drive FileProvider on-demand hydration.
-- `make-macos-app.sh [LIBRARY_ROOT] [APP_OUT_PATH]` — Builds a native double-clickable macOS app / folder droplet (`~/Applications/Pictures Gallery.app`) that starts `gallery_server.py` if needed and opens `http://127.0.0.1:8765` (dragging any folder onto the app switches the server to that folder).
-- `gallery_server.py` — Local dark masonry browser at `http://127.0.0.1:8765`:
-  - Full-text & CLIP visual search, tag chips, folder/subfolder filter, infinite scroll, lightbox with cached-thumb fallback, Reveal in Finder, and live refiling.
-  - **Brainstorm** (`b`): seeded deterministic shuffle across the active filter/scope with infinite scroll.
-  - **Explore (2AFC)** (`2`): keyboard-driven paired comparison (`a` Left, `s` Neither/escape, `d` Right, `z` Undo, `g` Show Matches, `r` Restart) steering through 512-D CLIP space within the active selection, with 2D PCA trajectory analysis and JSON export (`logs/trajectories/`).
-  - **Inbox / Auto-File** (`3`), **Likely Misfiled** (`4`), and **Duplicates** (`5`) curation tabs.
-  - Press **`?`** anywhere for the full keyboard shortcut overlay.
+## Optional: Visual Atlases & Mathematica Network Export
+
+```bash
+# 2D UMAP scatter map, 12k organic micro-thumbnail galaxy, and 12k zero-overlap packed mosaic
+uv run --project /path/to/pictures-tools python /path/to/pictures-tools/clip_atlas.py
+
+# Export MST-connected folder-centroid semantic graph (.wl for Mathematica + .graphml)
+uv run --project /path/to/pictures-tools python /path/to/pictures-tools/export_centroid_graph.py
+```
+Outputs are written to `~/.cache/pictures-index/atlas/`.
+
+## Optional: macOS Native App Droplet
+```bash
+./make-macos-app.sh ~/Pictures ~/Applications/"Pictures Gallery.app"
+```
+Double-clicking the app starts `gallery_server.py` if needed and opens `http://127.0.0.1:8765`. Dragging any other image folder onto the app switches the server to that folder.
+
+---
+
+## Core Scripts Reference
+| Script | Purpose |
+|---|---|
+| `gallery_server.py` | Local dark masonry web server, search, sidebar filters, Inbox, Dups, 2AFC Explore, and Tools runner |
+| `build_index.py <dir> [--force-thumbs]` | Incrementally builds `index.sqlite` (FTS5) and 480px EXIF-transposed WebP thumbnails |
+| `embed_index.py` | Computes 512-D CLIP embeddings (`embeddings.npz`) and folder centroids (`folder_centroids.npz`) |
+| `perceptual_index.py [--force]` | Computes OKLab 3-color palettes, CIE $xy$, lightness, chroma, complexity, and aspect (`perceptual.npz` + SQLite) |
+| `dedup_scan.py [--phash-max 4] [--min-clip 0.85]` | All-pairs 64-bit pHash + CLIP-gated duplicate clustering (`duplicates.json`) |
+| `ingest_pipeline.py <dir> [--dry-run]` | Normalizes extensions, sniffs extensionless files, archives HDR/RAW/PSD/PDF/Video/Audio masters with PNG proxies, and dedups `_Inbox` |
+| `semantic_tagger.py` / `repair_untagged.py` / `retag_single.py` | Local Apple Silicon MLX VLM (`Qwen2.5-VL`) XMP/IPTC taggers |
+| `stamp_folder_xmp.py` / `rename_from_xmp.py` | Batch folder-hierarchy XMP stamping and metadata-based generic filename renaming |
+| `clip_atlas.py` / `export_centroid_graph.py` | 2D UMAP micro-thumbnail atlases and Mathematica/GraphML centroid network exporters |
+| `audit_folder.py` / `auto_filer.py` | CLI folder health audit and CLIP auto-filing suggester |

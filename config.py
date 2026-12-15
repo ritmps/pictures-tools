@@ -28,6 +28,7 @@ DEFAULTS = {
     "clip_model": "ViT-B-32",
     "clip_pretrained": "laion2b_s34b_b79k",
     "vlm_model": "mlx-community/Qwen2.5-VL-7B-Instruct-4bit",
+    "sync_host": "mini",
 }
 
 
@@ -67,6 +68,7 @@ class Config:
     clip_model: str
     clip_pretrained: str
     vlm_model: str
+    sync_host: str
 
 
 def load_config() -> Config:
@@ -85,6 +87,8 @@ def load_config() -> Config:
         raw["library_root"] = os.environ["PICTURES_ROOT"]
     if os.environ.get("PICTURES_CACHE"):
         raw["cache_dir"] = os.environ["PICTURES_CACHE"]
+    if os.environ.get("PICTURES_SYNC_HOST"):
+        raw["sync_host"] = os.environ["PICTURES_SYNC_HOST"]
 
     root = Path(raw["library_root"]).expanduser().resolve()
     cache_dir = Path(raw["cache_dir"]).expanduser().resolve()
@@ -116,6 +120,7 @@ def load_config() -> Config:
         clip_model=str(raw["clip_model"]),
         clip_pretrained=str(raw["clip_pretrained"]),
         vlm_model=str(raw["vlm_model"]),
+        sync_host=str(raw["sync_host"]),
     )
 
 

@@ -1,7 +1,7 @@
 [project]
 name = "pictures-tools"
-version = "0.1.0"
-description = "Local visual-reference library curation, CLIP semantic search, and 2AFC exploration toolkit."
+version = "0.2.0"
+description = "Local visual-reference library curation, CLIP semantic search, OKLab perceptual filtering, and 2AFC exploration toolkit."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -18,4 +18,11 @@ dependencies = [
 [project.optional-dependencies]
 vlm = [
     "mlx-vlm",
+    "pyexiftool",
+]
+atlas = [
+    "umap-learn",
+]
+hdr = [
+    "opencv-python-headless",
 ]

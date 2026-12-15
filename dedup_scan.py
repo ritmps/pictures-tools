@@ -52,6 +52,7 @@ def keep_rank(item: dict) -> tuple:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--phash-max", type=int, default=4, help="Max 64-bit pHash Hamming distance (default 4)")
+    parser.add_argument("--min-clip", type=float, default=0.85, help="Min CLIP cosine similarity for pHash >= 2 edges (default 0.85)")
     args = parser.parse_args()
 
     t0 = time.time()
@@ -127,7 +128,29 @@ def main():
             if gi < gj:
                 edges.append((valid_paths[gi], valid_paths[gj], int(dists[r_idx, c_idx])))
 
-    print(f"All-pairs scan finished in {time.time() - t1:.1f}s: {len(edges):,} pairs with pHash <= {args.phash_max}", flush=True)
+    # Filter weak pHash edges by CLIP similarity BEFORE Union-Find to prevent transitive false-positive chaining.
+    # - pHash == 0: always kept (100% recall on exact visual matches)
+    # - pHash == 1: kept if CLIP unavailable or sim >= min(0.75, args.min_clip)
+    # - pHash >= 2: kept if CLIP unavailable or sim >= args.min_clip
+    filtered_edges = []
+    gated_out = 0
+    clip_d1 = min(0.75, args.min_clip)
+    for p1, p2, dist in edges:
+        if dist > 0:
+            v1, v2 = clip_map.get(p1), clip_map.get(p2)
+            if v1 is not None and v2 is not None:
+                sim = float(np.dot(v1, v2))
+                thresh = clip_d1 if dist == 1 else args.min_clip
+                if sim < thresh:
+                    gated_out += 1
+                    continue
+        filtered_edges.append((p1, p2, dist))
+
+    print(
+        f"All-pairs scan finished in {time.time() - t1:.1f}s: {len(edges):,} pairs with pHash <= {args.phash_max} "
+        f"({gated_out:,} gated out by CLIP < {args.min_clip:.2f}, {len(filtered_edges):,} kept)",
+        flush=True,
+    )
 
     # Cluster with Union-Find
     parent = {}
@@ -143,7 +166,7 @@ def main():
 
     nodes = set()
     edge_dist = {}
-    for p1, p2, dist in edges:
+    for p1, p2, dist in filtered_edges:
         nodes.add(p1)
         nodes.add(p2)
         union(p1, p2)
