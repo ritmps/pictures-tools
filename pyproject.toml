@@ -1,6 +1,6 @@
 [project]
 name = "pictures-tools"
-version = "0.2.0"
+version = "0.2.1"
 description = "Local visual-reference library curation, CLIP semantic search, OKLab perceptual filtering, and 2AFC exploration toolkit."
 readme = "README.md"
 requires-python = ">=3.11"
