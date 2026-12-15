@@ -2178,6 +2178,9 @@ async def api_tools_run(request: Request):
             ("1/2 Render 2D UMAP CLIP Atlases", [py, str(TOOLS_DIR / "clip_atlas.py")]),
             ("2/2 Export Mathematica (.wl) & GraphML Network", [py, str(TOOLS_DIR / "export_centroid_graph.py")]),
         ]
+    elif action == "backup_curation":
+        label = "Backup Curation Snapshot"
+        cmds = [(label, [py, str(TOOLS_DIR / "backup_curation.py")])]
     elif action == "dedup":
         label = "Rescan Duplicates (pHash)"
         cmds = [(label, [py, str(TOOLS_DIR / "dedup_scan.py")])]
@@ -2460,6 +2463,7 @@ HTML = """<!doctype html>
       <button class="tools-item" id="toolEmbedBtn" onclick="runTool('embed')"><span>Update CLIP Embeddings</span><span class="sub" id="toolEmbedSub">MPS</span></button>
       <button class="tools-item" onclick="runTool('perceptual')"><span>Update Perceptual &amp; Color</span><span class="sub">OKLab</span></button>
       <button class="tools-item" onclick="runTool('wl_artifacts')"><span>Generate WL &amp; Atlas Artifacts</span><span class="sub">UMAP/.wl</span></button>
+      <button class="tools-item" onclick="runTool('backup_curation')"><span>Backup Curation Snapshot</span><span class="sub">JSON.gz</span></button>
       <button class="tools-item" id="toolDedupBtn" onclick="runTool('dedup')"><span>Rescan Duplicates</span><span class="sub" id="toolDedupSub">pHash</span></button>
       <button class="tools-item" onclick="runTool('validate')"><span>Validate &amp; Prune Stale DB</span><span class="sub">cloud-safe</span></button>
       <div class="tools-sep"></div>

@@ -142,4 +142,5 @@ Double-clicking the app starts `gallery_server.py` if needed and opens `http://1
 | `semantic_tagger.py` / `repair_untagged.py` / `retag_single.py` | Local Apple Silicon MLX VLM (`Qwen2.5-VL`) XMP/IPTC taggers |
 | `stamp_folder_xmp.py` / `rename_from_xmp.py` | Batch folder-hierarchy XMP stamping and metadata-based generic filename renaming |
 | `clip_atlas.py` / `export_centroid_graph.py` | 2D UMAP micro-thumbnail atlases and Mathematica/GraphML centroid network exporters |
+| `backup_curation.py [--restore]` | Cloud-safe portable backup & restore of `dup_ignored.json` and gzipped metadata catalog snapshot |
 | `audit_folder.py` / `auto_filer.py` | CLI folder health audit and CLIP auto-filing suggester |
