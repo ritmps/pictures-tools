@@ -2,6 +2,8 @@
 
 A fast, taxonomy-agnostic local curation and exploration toolkit for personal or research image libraries (tested up to 25,000+ images). Works on any nested folder of images—folder trees, CLIP centroids, color palettes, and search adapt automatically to your directory hierarchy.
 
+![Pictures Gallery Browser with OKLab Perceptual Sidebar](assets/screenshot-gallery.jpg)
+
 ## Highlights
 - **Dark Masonry Browser** (`http://127.0.0.1:8765`) with stable shortest-column layout (zero scroll reshuffling), infinite scroll, and collapsible left sidebar (`[`).
 - **Dual Search:** Full-text SQLite FTS5 (`Keyword / Tag`) + 512-D **CLIP** natural-language visual search (`Visual (CLIP)`) + **More Like This** (`m`).
