@@ -2552,9 +2552,13 @@ HTML = """<!doctype html>
 
   <div class="sb-sec">
     <div class="sb-head"><span>Organization</span></div>
-    <select id="folder" style="width:100%;"><option value="">All folders</option></select>
+    <div id="fPicker" style="display:flex;flex-direction:column;gap:5px;">
+      <select id="fBucket" style="width:100%;" onchange="onNavBucketChange()"><option value="">All folders</option></select>
+      <select id="fGroup" style="width:100%;display:none;" onchange="onNavGroupChange()"><option value="">All groups</option></select>
+      <select id="fSubfolder" style="width:100%;display:none;" onchange="onNavSubChange()"><option value="">All subgroups</option></select>
+    </div>
     <label style="font-size:11.5px;color:var(--muted);display:flex;align-items:center;gap:5px;cursor:pointer;">
-      <input id="subfolders" type="checkbox" /> Include subfolders
+      <input id="subfolders" type="checkbox" checked /> Include subfolders
     </label>
   </div>
 
@@ -2807,7 +2811,7 @@ HTML = """<!doctype html>
   </div>
 </div>
 <script>
-let state = { q:"", mode:"fts", folder:"", subfolders:false, tag:"", similarTo:"", similarLabel:"", minSim:0.20, color:"", colorTol:0.16, chroma:"", lightness:"", aspect:"", sort:"", seed:0, offset:0, limit:100, total:0, loading:false, reqId:0, items:[], currentIdx:-1, currentItem:null, allTags:[], tagSort:"count", tagFilter:"", folderTree:{} };
+let state = { q:"", mode:"fts", folder:"", subfolders:true, tag:"", similarTo:"", similarLabel:"", minSim:0.20, color:"", colorTol:0.16, chroma:"", lightness:"", aspect:"", sort:"", seed:0, offset:0, limit:100, total:0, loading:false, reqId:0, items:[], currentIdx:-1, currentItem:null, allTags:[], tagSort:"count", tagFilter:"", folderTree:{}, folderCounts:{} };
 const grid = document.getElementById("grid");
 const stat = document.getElementById("stat");
 const moreBtn = document.getElementById("moreBtn");
@@ -2841,17 +2845,103 @@ function toggleTagExpand() {
   btn.textContent = exp ? "Collapse" : "Expand";
 }
 
+function _computeRecursiveFolderCounts(foldersArr) {
+  const rec = {};
+  for (const f of (foldersArr || [])) {
+    const parts = (f.folder || "").split("/").filter(Boolean);
+    const c = f.cnt || 0;
+    for (let i = 1; i <= parts.length; i++) {
+      const pref = parts.slice(0, i).join("/");
+      rec[pref] = (rec[pref] || 0) + c;
+    }
+  }
+  return rec;
+}
+function renderNavFolderPicker(totalCount) {
+  const bSel = document.getElementById("fBucket");
+  const gSel = document.getElementById("fGroup");
+  const sSel = document.getElementById("fSubfolder");
+  if (!bSel) return;
+  const tree = state.folderTree || {};
+  const counts = state.folderCounts || {};
+  const curParts = (state.folder || "").split("/").filter(Boolean);
+  const curB = curParts[0] || "";
+  const curG = curParts.length >= 2 ? (curParts[0] + "/" + curParts[1]) : "";
+  const curS = curParts.length >= 3 ? (curParts[0] + "/" + curParts[1] + "/" + curParts[2]) : "";
+
+  const buckets = Object.keys(tree).sort();
+  bSel.innerHTML = `<option value="">All folders (${(totalCount || 0).toLocaleString()})</option>` +
+    buckets.map(b => `<option value="${b}">${b} (${(counts[b] || 0).toLocaleString()})</option>`).join("");
+  bSel.value = curB;
+
+  if (curB && tree[curB]) {
+    const l2Set = new Set();
+    for (const full of tree[curB]) {
+      const p = full.split("/");
+      if (p.length >= 2) l2Set.add(p[0] + "/" + p[1]);
+    }
+    const l2List = [...l2Set].sort();
+    if (l2List.length) {
+      gSel.style.display = "";
+      gSel.innerHTML = `<option value="">All in ${curB} (${(counts[curB] || 0).toLocaleString()})</option>` +
+        l2List.map(g => `<option value="${g}">${g.split("/")[1]} (${(counts[g] || 0).toLocaleString()})</option>`).join("");
+      gSel.value = curG;
+    } else {
+      gSel.style.display = "none"; gSel.value = "";
+    }
+  } else {
+    gSel.style.display = "none"; gSel.value = "";
+  }
+
+  if (curG && tree[curB]) {
+    const pref = curG + "/";
+    const l3Set = new Set();
+    for (const full of tree[curB]) {
+      if (full.startsWith(pref)) {
+        const rest = full.slice(pref.length).split("/")[0];
+        if (rest) l3Set.add(pref + rest);
+      }
+    }
+    const l3List = [...l3Set].sort();
+    if (l3List.length) {
+      sSel.style.display = "";
+      sSel.innerHTML = `<option value="">All in ${curG.split("/")[1]} (${(counts[curG] || 0).toLocaleString()})</option>` +
+        l3List.map(s => `<option value="${s}">${s.split("/")[2]} (${(counts[s] || 0).toLocaleString()})</option>`).join("");
+      sSel.value = curS;
+    } else {
+      sSel.style.display = "none"; sSel.value = "";
+    }
+  } else {
+    sSel.style.display = "none"; sSel.value = "";
+  }
+}
+function onNavBucketChange() {
+  state.folder = document.getElementById("fBucket").value || "";
+  renderNavFolderPicker(state.totalIndexed || 0);
+  onFilterChange();
+}
+function onNavGroupChange() {
+  const b = document.getElementById("fBucket").value || "";
+  const g = document.getElementById("fGroup").value || "";
+  state.folder = g || b;
+  renderNavFolderPicker(state.totalIndexed || 0);
+  onFilterChange();
+}
+function onNavSubChange() {
+  const b = document.getElementById("fBucket").value || "";
+  const g = document.getElementById("fGroup").value || "";
+  const s = document.getElementById("fSubfolder").value || "";
+  state.folder = s || g || b;
+  onFilterChange();
+}
+
 async function loadStats() {
   const s = await (await fetch("/api/stats")).json();
-  const sel = document.getElementById("folder");
-  sel.innerHTML = '<option value="">All folders (' + s.total + ')</option>';
-  for (const f of s.folders) {
-    const o = document.createElement("option");
-    o.value = f.folder; o.textContent = f.folder + " (" + f.cnt + ")";
-    sel.appendChild(o);
-  }
+  state.totalIndexed = s.total || 0;
   state.allTags = s.top_tags || [];
   state.folderTree = s.folder_tree || {};
+  state.folderCounts = _computeRecursiveFolderCounts(s.folders || []);
+  renderNavFolderPicker(state.totalIndexed);
   const mModalOpen = document.getElementById("modal").classList.contains("open");
   const mBucketEl = document.getElementById("mBucket");
   if (!mModalOpen || mBucketEl.options.length <= 1) {
@@ -3272,18 +3362,42 @@ async function postCurrentTo(target) {
     return;
   }
 
+  let composeUrl = "";
+  let composeName = "";
+  if (target === "bluesky") {
+    composeUrl = "https://bsky.app/intent/compose?text=" + encodeURIComponent(caption);
+    composeName = "Bluesky";
+  } else if (target === "tumblr") {
+    const qp = new URLSearchParams();
+    if (caption) qp.set("caption", caption);
+    if (tags.length) qp.set("tags", tags.join(","));
+    composeUrl = "https://www.tumblr.com/new/photo?" + qp.toString();
+    composeName = "Tumblr";
+  }
+
   hint.textContent = "Copying image to clipboard...";
   let copiedLocal = false;
   let usedThumb = false;
+  let clipPromise = null;
   if (navigator.clipboard && window.ClipboardItem) {
+    // Initiate ClipboardItem synchronously inside the click gesture
+    const blobPromise = fetch(pngUrl).then(async r => {
+      if (!r.ok) throw new Error(await r.text());
+      usedThumb = r.headers.get("X-Used-Thumb") === "1";
+      return r.blob();
+    });
+    clipPromise = navigator.clipboard.write([new ClipboardItem({ "image/png": blobPromise })]);
+  }
+
+  // Open compose tab synchronously inside the click gesture (before any await) so remote-latency fetches never trip popup blockers
+  let popup = null;
+  if (composeUrl) {
+    popup = window.open(composeUrl, "_blank", "noopener");
+  }
+
+  if (clipPromise) {
     try {
-      // Safari/iPadOS requires ClipboardItem to be passed synchronously in the click gesture with a Promise
-      const blobPromise = fetch(pngUrl).then(async r => {
-        if (!r.ok) throw new Error(await r.text());
-        usedThumb = r.headers.get("X-Used-Thumb") === "1";
-        return r.blob();
-      });
-      await navigator.clipboard.write([new ClipboardItem({ "image/png": blobPromise })]);
+      await clipPromise;
       copiedLocal = true;
     } catch (e) {
       copiedLocal = false;
@@ -3311,16 +3425,9 @@ async function postCurrentTo(target) {
     hint.textContent = `Image copied to clipboard${note} — press ⌘V anywhere ✓`;
     return;
   }
-  if (target === "bluesky") {
-    const text = caption;
-    window.open("https://bsky.app/intent/compose?text=" + encodeURIComponent(text), "_blank", "noopener");
-    hint.textContent = `Image copied${note} — press ⌘V in Bluesky to attach ✓`;
-  } else if (target === "tumblr") {
-    const qp = new URLSearchParams();
-    if (caption) qp.set("caption", caption);
-    if (tags.length) qp.set("tags", tags.join(","));
-    window.open("https://www.tumblr.com/new/photo?" + qp.toString(), "_blank", "noopener");
-    hint.textContent = `Image copied${note} — press ⌘V in Tumblr to attach ✓`;
+  if (composeUrl) {
+    const linkHtml = `<a href="${composeUrl}" target="_blank" rel="noopener" style="color:var(--accent);text-decoration:underline;margin-left:6px;">Open ${composeName} →</a>`;
+    hint.innerHTML = `Image copied${note} — press ⌘V in ${composeName} to attach ✓` + (popup ? "" : linkHtml);
   }
 }
 function openToolsModal() {
@@ -3855,7 +3962,6 @@ document.getElementById("simSlider").addEventListener("input", e => {
   clearTimeout(simTimer);
   simTimer = setTimeout(() => onFilterChange(), 120);
 });
-document.getElementById("folder").addEventListener("change", e => { state.folder = e.target.value; onFilterChange(); });
 document.getElementById("subfolders").addEventListener("change", e => { state.subfolders = e.target.checked; onFilterChange(); });
 document.getElementById("tagFilter").addEventListener("input", e => { state.tagFilter = e.target.value; renderTags(); });
 document.getElementById("tagSort").addEventListener("change", e => { state.tagSort = e.target.value; renderTags(); });
@@ -4034,7 +4140,7 @@ document.getElementById("clearBtn").onclick = () => {
     loadDups(true);
     return;
   }
-  state.q = ""; state.folder = ""; state.subfolders = false; state.tag = ""; state.tagFilter = "";
+  state.q = ""; state.folder = ""; state.subfolders = true; state.tag = ""; state.tagFilter = "";
   state.similarTo = ""; state.similarLabel = ""; state.sort = ""; state.seed = 0;
   state.color = ""; state.chroma = ""; state.lightness = ""; state.aspect = "";
   if (sortModeEl) sortModeEl.value = "";
@@ -4050,7 +4156,8 @@ document.getElementById("clearBtn").onclick = () => {
   }
   updateSimBar();
   syncBrainstormBtn();
-  document.getElementById("q").value = ""; document.getElementById("folder").value = ""; document.getElementById("subfolders").checked = false; document.getElementById("tagFilter").value = "";
+  document.getElementById("q").value = ""; document.getElementById("subfolders").checked = true; document.getElementById("tagFilter").value = "";
+  renderNavFolderPicker(state.totalIndexed || 0);
   renderTags(); onFilterChange();
 };
 moreBtn.onclick = () => loadImages(false);
