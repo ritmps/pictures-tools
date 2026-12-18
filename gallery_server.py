@@ -2811,7 +2811,7 @@ HTML = """<!doctype html>
   </div>
 </div>
 <script>
-let state = { q:"", mode:"fts", folder:"", subfolders:true, tag:"", similarTo:"", similarLabel:"", minSim:0.20, color:"", colorTol:0.16, chroma:"", lightness:"", aspect:"", sort:"", seed:0, offset:0, limit:100, total:0, loading:false, reqId:0, items:[], currentIdx:-1, currentItem:null, allTags:[], tagSort:"count", tagFilter:"", folderTree:{}, folderCounts:{} };
+let state = { q:"", mode:"fts", folder:"", subfolders:true, tag:"", similarTo:"", similarLabel:"", minSim:0.20, color:"", colorTol:0.16, chroma:"", lightness:"", aspect:"", sort:"", seed:0, offset:0, limit:100, total:0, loading:false, reqId:0, items:[], currentIdx:-1, currentItem:null, allTags:[], tagSort:"count", tagFilter:"", folderTree:{}, folderCounts:{}, folderDirectCounts:{} };
 const grid = document.getElementById("grid");
 const stat = document.getElementById("stat");
 const moreBtn = document.getElementById("moreBtn");
@@ -2845,86 +2845,106 @@ function toggleTagExpand() {
   btn.textContent = exp ? "Collapse" : "Expand";
 }
 
-function _computeRecursiveFolderCounts(foldersArr) {
+function _computeFolderCounts(foldersArr) {
   const rec = {};
+  const direct = {};
   for (const f of (foldersArr || [])) {
-    const parts = (f.folder || "").split("/").filter(Boolean);
+    const folder = (f.folder || "").trim();
+    const parts = folder.split("/").filter(Boolean);
     const c = f.cnt || 0;
+    if (parts.length) direct[parts.join("/")] = (direct[parts.join("/")] || 0) + c;
     for (let i = 1; i <= parts.length; i++) {
       const pref = parts.slice(0, i).join("/");
       rec[pref] = (rec[pref] || 0) + c;
     }
   }
-  return rec;
+  return { rec, direct };
 }
-function renderNavFolderPicker(totalCount) {
+function renderNavFolderPicker(totalCount, fromLevel=1) {
   const bSel = document.getElementById("fBucket");
   const gSel = document.getElementById("fGroup");
   const sSel = document.getElementById("fSubfolder");
   if (!bSel) return;
   const tree = state.folderTree || {};
-  const counts = state.folderCounts || {};
+  const incSubs = !!state.subfolders;
+  const counts = incSubs ? (state.folderCounts || {}) : (state.folderDirectCounts || {});
   const curParts = (state.folder || "").split("/").filter(Boolean);
   const curB = curParts[0] || "";
   const curG = curParts.length >= 2 ? (curParts[0] + "/" + curParts[1]) : "";
   const curS = curParts.length >= 3 ? (curParts[0] + "/" + curParts[1] + "/" + curParts[2]) : "";
 
-  const buckets = Object.keys(tree).sort();
-  bSel.innerHTML = `<option value="">All folders (${(totalCount || 0).toLocaleString()})</option>` +
-    buckets.map(b => `<option value="${b}">${b} (${(counts[b] || 0).toLocaleString()})</option>`).join("");
-  bSel.value = curB;
+  if (fromLevel <= 1) {
+    const buckets = Object.keys(tree).sort();
+    bSel.innerHTML = `<option value="">All folders (${(totalCount || 0).toLocaleString()})</option>` +
+      buckets.map(b => {
+        const cnt = counts[b] || 0;
+        const lbl = incSubs ? `${b} (${cnt.toLocaleString()})` : `${b} (${cnt.toLocaleString()} loose)`;
+        return `<option value="${b}">${lbl}</option>`;
+      }).join("");
+    bSel.value = curB;
+  }
 
-  if (curB && tree[curB]) {
-    const l2Set = new Set();
-    for (const full of tree[curB]) {
-      const p = full.split("/");
-      if (p.length >= 2) l2Set.add(p[0] + "/" + p[1]);
-    }
-    const l2List = [...l2Set].sort();
-    if (l2List.length) {
-      gSel.style.display = "";
-      gSel.innerHTML = `<option value="">All in ${curB} (${(counts[curB] || 0).toLocaleString()})</option>` +
-        l2List.map(g => `<option value="${g}">${g.split("/")[1]} (${(counts[g] || 0).toLocaleString()})</option>`).join("");
-      gSel.value = curG;
+  if (fromLevel <= 2) {
+    if (curB && tree[curB]) {
+      const l2Set = new Set();
+      for (const full of tree[curB]) {
+        const p = full.split("/");
+        if (p.length >= 2) l2Set.add(p[0] + "/" + p[1]);
+      }
+      const l2List = [...l2Set].sort();
+      if (l2List.length) {
+        gSel.style.display = "";
+        const topLbl = incSubs
+          ? `All in ${curB} (${(counts[curB] || 0).toLocaleString()})`
+          : `Loose in ${curB} (${(counts[curB] || 0).toLocaleString()})`;
+        gSel.innerHTML = `<option value="">${topLbl}</option>` +
+          l2List.map(g => `<option value="${g}">${g.split("/")[1]} (${(counts[g] || 0).toLocaleString()})</option>`).join("");
+        gSel.value = curG;
+      } else {
+        gSel.style.display = "none"; gSel.value = "";
+      }
     } else {
       gSel.style.display = "none"; gSel.value = "";
     }
-  } else {
-    gSel.style.display = "none"; gSel.value = "";
   }
 
-  if (curG && tree[curB]) {
-    const pref = curG + "/";
-    const l3Set = new Set();
-    for (const full of tree[curB]) {
-      if (full.startsWith(pref)) {
-        const rest = full.slice(pref.length).split("/")[0];
-        if (rest) l3Set.add(pref + rest);
+  if (fromLevel <= 3) {
+    if (curG && tree[curB]) {
+      const pref = curG + "/";
+      const l3Set = new Set();
+      for (const full of tree[curB]) {
+        if (full.startsWith(pref)) {
+          const rest = full.slice(pref.length).split("/")[0];
+          if (rest) l3Set.add(pref + rest);
+        }
       }
-    }
-    const l3List = [...l3Set].sort();
-    if (l3List.length) {
-      sSel.style.display = "";
-      sSel.innerHTML = `<option value="">All in ${curG.split("/")[1]} (${(counts[curG] || 0).toLocaleString()})</option>` +
-        l3List.map(s => `<option value="${s}">${s.split("/")[2]} (${(counts[s] || 0).toLocaleString()})</option>`).join("");
-      sSel.value = curS;
+      const l3List = [...l3Set].sort();
+      if (l3List.length) {
+        sSel.style.display = "";
+        const topLbl = incSubs
+          ? `All in ${curG.split("/")[1]} (${(counts[curG] || 0).toLocaleString()})`
+          : `Loose in ${curG.split("/")[1]} (${(counts[curG] || 0).toLocaleString()})`;
+        sSel.innerHTML = `<option value="">${topLbl}</option>` +
+          l3List.map(s => `<option value="${s}">${s.split("/")[2]} (${(counts[s] || 0).toLocaleString()})</option>`).join("");
+        sSel.value = curS;
+      } else {
+        sSel.style.display = "none"; sSel.value = "";
+      }
     } else {
       sSel.style.display = "none"; sSel.value = "";
     }
-  } else {
-    sSel.style.display = "none"; sSel.value = "";
   }
 }
 function onNavBucketChange() {
   state.folder = document.getElementById("fBucket").value || "";
-  renderNavFolderPicker(state.totalIndexed || 0);
+  renderNavFolderPicker(state.totalIndexed || 0, 2);
   onFilterChange();
 }
 function onNavGroupChange() {
   const b = document.getElementById("fBucket").value || "";
   const g = document.getElementById("fGroup").value || "";
   state.folder = g || b;
-  renderNavFolderPicker(state.totalIndexed || 0);
+  renderNavFolderPicker(state.totalIndexed || 0, 3);
   onFilterChange();
 }
 function onNavSubChange() {
@@ -2940,8 +2960,10 @@ async function loadStats() {
   state.totalIndexed = s.total || 0;
   state.allTags = s.top_tags || [];
   state.folderTree = s.folder_tree || {};
-  state.folderCounts = _computeRecursiveFolderCounts(s.folders || []);
-  renderNavFolderPicker(state.totalIndexed);
+  const fc = _computeFolderCounts(s.folders || []);
+  state.folderCounts = fc.rec;
+  state.folderDirectCounts = fc.direct;
+  renderNavFolderPicker(state.totalIndexed, 1);
   const mModalOpen = document.getElementById("modal").classList.contains("open");
   const mBucketEl = document.getElementById("mBucket");
   if (!mModalOpen || mBucketEl.options.length <= 1) {
@@ -3898,7 +3920,7 @@ async function autoRenameCurrentItem() {
 
 async function retagCurrentItem() {
   if (!state.currentItem) return;
-  const hint = prompt("Optional hint for the VLM (e.g. artist name, subject, or year) — leave blank for automatic:", "");
+  const hint = prompt("Optional hint for the VLM (e.g. 'Jack DeJohnette, jazz drummer') — leave blank for automatic:", "");
   if (hint === null) return;
   const btn = document.getElementById("mRetagBtn");
   btn.disabled = true; btn.textContent = "Tagging (VLM)...";
@@ -3962,7 +3984,7 @@ document.getElementById("simSlider").addEventListener("input", e => {
   clearTimeout(simTimer);
   simTimer = setTimeout(() => onFilterChange(), 120);
 });
-document.getElementById("subfolders").addEventListener("change", e => { state.subfolders = e.target.checked; onFilterChange(); });
+document.getElementById("subfolders").addEventListener("change", e => { state.subfolders = e.target.checked; renderNavFolderPicker(state.totalIndexed || 0, 1); onFilterChange(); });
 document.getElementById("tagFilter").addEventListener("input", e => { state.tagFilter = e.target.value; renderTags(); });
 document.getElementById("tagSort").addEventListener("change", e => { state.tagSort = e.target.value; renderTags(); });
 const sortModeEl = document.getElementById("sortMode");
@@ -4783,6 +4805,7 @@ async function fileInboxItem(btn, relPath, destFolder) {
   }
 }
 
+document.getElementById("subfolders").checked = state.subfolders;
 loadStats();
 loadImages(true);
 </script>
@@ -4837,8 +4860,14 @@ app = Starlette(routes=[
 
 if __name__ == "__main__":
     import socket
+    bind_all = os.environ.get("PICTURES_BIND_ALL", "").lower() in ("1", "true", "yes")
+    bind_addrs = (
+        ((socket.AF_INET, ("0.0.0.0", cfg.port)), (socket.AF_INET6, ("::", cfg.port)))
+        if bind_all
+        else ((socket.AF_INET, ("127.0.0.1", cfg.port)), (socket.AF_INET6, ("::1", cfg.port)))
+    )
     socks = []
-    for fam, addr in ((socket.AF_INET, ("0.0.0.0", cfg.port)), (socket.AF_INET6, ("::", cfg.port))):
+    for fam, addr in bind_addrs:
         try:
             s = socket.socket(fam, socket.SOCK_STREAM)
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -4849,17 +4878,22 @@ if __name__ == "__main__":
             socks.append(s)
         except OSError:
             pass
-    print(f"Serving Pictures gallery on IPv4+IPv6 port {cfg.port} (root: {ROOT}, index: {DB_PATH})")
+    scope = "all interfaces" if bind_all else "localhost only"
+    print(f"Serving Pictures gallery on {scope} (IPv4+IPv6 port {cfg.port}, root: {ROOT}, index: {DB_PATH})")
     config = uvicorn.Config(app, log_level="warning")
     server = uvicorn.Server(config)
     _UVICORN_SERVER = server
     import asyncio
-    asyncio.run(server.serve(sockets=socks))
-    for s in socks:
-        try:
-            s.close()
-        except OSError:
-            pass
+    try:
+        asyncio.run(server.serve(sockets=socks))
+    except KeyboardInterrupt:
+        print("\nShutting down.", flush=True)
+    finally:
+        for s in socks:
+            try:
+                s.close()
+            except OSError:
+                pass
     if _RESTART_REQUESTED:
         print("Restarting gallery_server.py via os.execv...", flush=True)
         os.execv(sys.executable, [sys.executable, *sys.argv])
