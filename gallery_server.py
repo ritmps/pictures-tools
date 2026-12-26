@@ -105,6 +105,22 @@ def get_perceptual():
     })
     return _PERC_CACHE
 
+def _palette_similarity_scores(perc: dict, q_idx: int) -> np.ndarray:
+    """Vectorized 3-swatch weighted symmetric Chamfer OKLab similarity in [0, 1]."""
+    pal_lab = perc["pal_lab"]  # (N, 3, 3)
+    pal_w = perc["pal_w"]      # (N, 3)
+    q_lab = pal_lab[q_idx]     # (3, 3)
+    q_w = pal_w[q_idx]         # (3,)
+    # Pairwise OKLab Delta-E between each query swatch (3) and each candidate swatch (3)
+    diff = pal_lab[:, None, :, :] - q_lab[None, :, None, :]  # (N, 3, 3, 3)
+    dist_mat = np.sqrt(np.sum(diff * diff, axis=-1))          # (N, 3, 3)
+    qw_sum = float(q_w.sum()) or 1.0
+    pw_sum = np.maximum(pal_w.sum(axis=1), 1e-6)
+    d_fwd = (dist_mat.min(axis=2) * q_w[None, :]).sum(axis=1) / qw_sum
+    d_bwd = (dist_mat.min(axis=1) * pal_w).sum(axis=1) / pw_sum
+    chamfer = 0.5 * (d_fwd + d_bwd)
+    return np.exp(-chamfer / 0.14).astype(np.float32)
+
 def _hex_to_oklab(hex_str: str) -> np.ndarray | None:
     s = hex_str.strip().lstrip("#")
     if len(s) != 6:
@@ -393,10 +409,81 @@ async def api_images(request: Request):
         return item_folder == f
 
     # First-class "More Like This" filter:
-    #   mode == "visual" -> CLIP cosine similarity
-    #   mode == "fts"    -> Keyword / Tag metadata overlap (Jaccard over keywords + artist + medium + era)
+    #   sim_mode == "chromatic" -> 3-swatch OKLab palette similarity (weighted symmetric Chamfer)
+    #   sim_mode == "blend"     -> 50/50 CLIP visual + OKLab palette similarity
+    #   mode == "visual"        -> CLIP cosine similarity
+    #   mode == "fts"           -> Keyword / Tag metadata overlap (Jaccard over keywords + artist + medium + era)
     # Composes with min_sim slider, folder, tag, q, Brainstorm seed, and infinite scroll.
+    sim_mode = (request.query_params.get("sim_mode") or "").strip().lower()
     if similar_to:
+        if sim_mode in ("chromatic", "blend"):
+            perc = get_perceptual()
+            if perc is None:
+                conn.close()
+                return JSONResponse({"total": 0, "items": [], "error": "Perceptual index not built yet."})
+            p_idx = perc["path_to_idx"].get(similar_to)
+            if p_idx is None:
+                conn.close()
+                return JSONResponse({"total": 0, "items": [], "error": "Image not in perceptual color index yet."})
+            c_sims = _palette_similarity_scores(perc, p_idx)
+            c_sims[p_idx] = -2.0
+
+            if sim_mode == "blend":
+                emb = get_embeddings()
+                e_idx = emb["path_to_idx"].get(similar_to)
+                if e_idx is None:
+                    conn.close()
+                    return JSONResponse({"total": 0, "items": [], "error": "Image not in CLIP index yet."})
+                v_sims = emb["vecs"] @ emb["vecs"][e_idx]
+                v_sims[e_idx] = -2.0
+                # Map perceptual scores onto CLIP index order
+                c_map = {perc["paths"][i]: float(c_sims[i]) for i in range(len(c_sims))}
+                c_aligned = np.array([c_map.get(rp, -2.0) for rp in emb["paths"]], dtype=np.float32)
+                valid = (c_aligned >= 0.0) & (v_sims > -1.5)
+                sims = np.where(valid, 0.5 * v_sims + 0.5 * c_aligned, -2.0)
+                order = np.argsort(-sims)[:500]
+                if min_sim > 0.0:
+                    order = order[sims[order] >= min_sim]
+                if len(order) == 0:
+                    conn.close()
+                    return JSONResponse({"total": 0, "items": []})
+                ranked_paths = [emb["paths"][int(i)] for i in order]
+                sim_map = {emb["paths"][int(i)]: round(float(sims[int(i)]), 3) for i in order}
+            else:
+                order = np.argsort(-c_sims)[:500]
+                if min_sim > 0.0:
+                    order = order[c_sims[order] >= min_sim]
+                if len(order) == 0:
+                    conn.close()
+                    return JSONResponse({"total": 0, "items": []})
+                ranked_paths = [perc["paths"][int(i)] for i in order]
+                sim_map = {perc["paths"][int(i)]: round(float(c_sims[int(i)]), 3) for i in order}
+
+            placeholders = ",".join("?" * len(ranked_paths))
+            rows = conn.execute(
+                f"""SELECT {select_cols}
+                    FROM {from_sql} WHERE i.rel_path IN ({placeholders})""",
+                ranked_paths,
+            ).fetchall()
+            conn.close()
+            by_path = {r["rel_path"]: dict(r) for r in rows}
+            filtered = []
+            for rp in ranked_paths:
+                item = by_path.get(rp)
+                if not item:
+                    continue
+                if not folder_matches(item["folder"]):
+                    continue
+                if tag.strip() and tag.strip().lower() not in (item["keywords"] or "").lower():
+                    continue
+                if not perceptual_matches(item):
+                    continue
+                item["sim"] = sim_map.get(rp)
+                filtered.append(item)
+            if seed > 0 or sort_mode:
+                apply_python_sort(filtered)
+            return JSONResponse({"total": len(filtered), "items": filtered[offset : offset + limit]})
+
         if mode == "fts":
             src_row = conn.execute(
                 "SELECT rel_path, artist, medium, era, keywords FROM images WHERE rel_path = ?",
@@ -2436,6 +2523,18 @@ HTML = """<!doctype html>
   .inbox-ex-thumb { width:54px; height:54px; object-fit:cover; border-radius:5px; border:1px solid var(--border); background:#090b0e; display:block; }
   .inbox-move-pill { font-size:11.5px; font-weight:600; padding:4px 9px; border-radius:6px; border:1px solid var(--border); color:var(--accent); white-space:nowrap; }
   .inbox-badge { display:inline-block; font-size:10px; font-weight:600; padding:1px 6px; border-radius:4px; background:#233044; color:#8ec5ff; margin-left:6px; vertical-align:middle; }
+  .chroma-layout { display:grid; grid-template-columns:minmax(360px, 640px) 1fr; gap:16px; align-items:start; }
+  @media (max-width:1100px){ .chroma-layout { grid-template-columns:1fr; } }
+  .chroma-stage { position:relative; background:#0d1016; border:1px solid var(--border); border-radius:10px; overflow:hidden; }
+  .chroma-stage canvas { display:block; width:100%; height:540px; cursor:crosshair; }
+  .chroma-tip { position:fixed; pointer-events:none; z-index:45; display:none; background:rgba(15,18,24,.96); border:1px solid var(--border); border-radius:8px; padding:8px; width:210px; box-shadow:0 8px 24px rgba(0,0,0,.6); font-size:11.5px; }
+  .chroma-tip img { width:100%; height:130px; object-fit:contain; background:#090b0e; border-radius:5px; margin-bottom:6px; display:block; }
+  .chroma-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(128px, 1fr)); gap:8px; max-height:540px; overflow-y:auto; padding-right:2px; }
+  .chroma-card { background:var(--card); border:1px solid var(--border); border-radius:7px; overflow:hidden; cursor:pointer; transition:border-color .12s, transform .1s; }
+  .chroma-card:hover { border-color:var(--accent); transform:translateY(-1px); }
+  .chroma-card img { width:100%; height:104px; object-fit:cover; display:block; background:#090b0e; }
+  .chroma-card .cm { padding:4px 6px; font-size:10.5px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; display:flex; align-items:center; gap:5px; }
+  .chroma-dot { width:9px; height:9px; border-radius:2px; flex-shrink:0; border:1px solid rgba(255,255,255,.3); }
 </style>
 </head>
 <body>
@@ -2444,6 +2543,7 @@ HTML = """<!doctype html>
   <h1>Pictures</h1>
   <button class="btn" id="tabGallery" onclick="switchTab('gallery')" style="padding:6px 10px;">Gallery</button>
   <button class="btn sec" id="tabExplore" onclick="switchTab('explore')" style="padding:6px 10px;">Explore</button>
+  <button class="btn sec" id="tabChromatic" onclick="switchTab('chromatic')" style="padding:6px 10px;">Chromatic</button>
   <button class="btn sec" id="tabInbox" onclick="switchTab('inbox')" style="padding:6px 10px;">Inbox</button>
   <button class="btn sec" id="tabDups" onclick="switchTab('dups')" style="padding:6px 10px;">Dups</button>
   <input id="q" type="search" placeholder="Search titles, tags, or Visual (CLIP)..." />
@@ -2565,6 +2665,11 @@ HTML = """<!doctype html>
   <div class="sb-sec" id="simBar" style="display:none;">
     <div class="sb-head"><span>Similarity Anchor</span></div>
     <span class="chip active" id="simChip" style="cursor:pointer;white-space:normal;" onclick="clearSimilar()" title="Clear More Like This filter"></span>
+    <div class="pill-row" id="simModePills">
+      <button class="pill-btn active" data-val="clip" onclick="setSimMode('clip')">CLIP</button>
+      <button class="pill-btn" data-val="chromatic" onclick="setSimMode('chromatic')">Palette</button>
+      <button class="pill-btn" data-val="blend" onclick="setSimMode('blend')">Blend</button>
+    </div>
     <label style="display:flex;align-items:center;gap:6px;font-size:11px;color:var(--muted);">
       <span>Min sim:</span>
       <input id="simSlider" type="range" min="0" max="0.90" step="0.02" value="0.20" style="flex:1;accent-color:var(--accent);" />
@@ -2645,6 +2750,37 @@ HTML = """<!doctype html>
   </div>
   <div class="traj-strip" id="exploreStrip"></div>
   <div class="analysis-panel" id="exploreAnalysis"></div>
+</main>
+<main id="chromaticView" style="display:none">
+  <div style="display:flex;align-items:center;gap:10px;margin-bottom:12px;flex-wrap:wrap;">
+    <h2 style="margin:0;font-size:16px;">Chromaticity Plot</h2>
+    <div class="pill-row" id="chromaProjPills" style="gap:4px;">
+      <button class="pill-btn active" data-val="cie_xy" onclick="setChromaProj('cie_xy')">CIE 1931 xy</button>
+      <button class="pill-btn" data-val="oklab_ab" onclick="setChromaProj('oklab_ab')">OKLab (a, b)</button>
+      <button class="pill-btn" data-val="oklch_hl" onclick="setChromaProj('oklch_hl')">OKLCH Hue × L</button>
+    </div>
+    <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--muted);cursor:pointer;">
+      <input id="chromaExclMono" type="checkbox" checked onchange="loadChromatic()" /> Hide B&amp;W
+    </label>
+    <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--muted);">
+      <span>Dot:</span>
+      <input id="chromaDotSize" type="range" min="1.5" max="6" step="0.5" value="2.5" style="width:68px;accent-color:var(--accent);" oninput="renderChromaticCanvas()" />
+    </label>
+    <span class="sub" id="chromaStat" style="margin-left:auto;">Click anywhere on the plot to find nearest images chromatically</span>
+  </div>
+  <div class="chroma-layout">
+    <div class="chroma-stage">
+      <canvas id="chromaCanvas"></canvas>
+    </div>
+    <div>
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;gap:8px;">
+        <span id="chromaPickHdr" style="font-size:12.5px;color:var(--muted);">Click a point or region in the plot to list the closest images chromatically.</span>
+        <button class="btn sec" id="chromaToGalleryBtn" style="display:none;padding:3px 9px;font-size:11.5px;" onclick="filterGalleryFromChromaPick()">Open in Gallery</button>
+      </div>
+      <div class="chroma-grid" id="chromaNearestGrid"></div>
+    </div>
+  </div>
+  <div class="chroma-tip" id="chromaTip"></div>
 </main>
 <main id="inboxView" style="display:none">
   <div style="display:flex;align-items:center;gap:12px;margin-bottom:14px;">
@@ -2730,7 +2866,8 @@ HTML = """<!doctype html>
         </div>
 
         <div class="modal-act-row">
-          <button class="btn" id="mSimilar" onclick="moreLikeThis()">More Like This<span class="kbd-mini">M</span></button>
+          <button class="btn" id="mSimilar" onclick="moreLikeThis('clip')">More Like This<span class="kbd-mini">M</span></button>
+          <button class="btn sec" id="mMatchPalette" onclick="moreLikeThis('chromatic')" title="Find images with matching 3-color OKLab palette">Match Palette</button>
           <div class="tools-wrap">
             <button class="btn sec" id="mPostBtn" onclick="togglePostMenu(event)">Post to ▾</button>
             <div class="tools-menu" id="postMenu" style="bottom:calc(100% + 6px);top:auto;left:0;right:auto;min-width:215px;">
@@ -2812,7 +2949,7 @@ HTML = """<!doctype html>
   </div>
 </div>
 <script>
-let state = { q:"", mode:"fts", folder:"", subfolders:true, tag:"", similarTo:"", similarLabel:"", minSim:0.20, color:"", colorTol:0.16, chroma:"", lightness:"", aspect:"", sort:"", seed:0, offset:0, limit:100, total:0, loading:false, reqId:0, items:[], currentIdx:-1, currentItem:null, allTags:[], tagSort:"count", tagFilter:"", folderTree:{}, folderCounts:{}, folderDirectCounts:{} };
+let state = { q:"", mode:"fts", folder:"", subfolders:true, tag:"", similarTo:"", similarLabel:"", simMode:"clip", minSim:0.20, color:"", colorTol:0.16, chroma:"", lightness:"", aspect:"", sort:"", seed:0, offset:0, limit:100, total:0, loading:false, reqId:0, items:[], currentIdx:-1, currentItem:null, allTags:[], tagSort:"count", tagFilter:"", folderTree:{}, folderCounts:{}, folderDirectCounts:{} };
 const grid = document.getElementById("grid");
 const stat = document.getElementById("stat");
 const moreBtn = document.getElementById("moreBtn");
@@ -3117,7 +3254,8 @@ async function loadImages(reset=false) {
   try {
     const params = new URLSearchParams({
       q:state.q, mode:state.mode, folder:state.folder, subfolders:state.subfolders ? "1" : "0",
-      tag:state.tag, similar_to:state.similarTo, min_sim:state.similarTo ? String(state.minSim) : "0",
+      tag:state.tag, similar_to:state.similarTo, sim_mode:state.similarTo ? state.simMode : "",
+      min_sim:state.similarTo ? String(state.minSim) : "0",
       color:state.color, color_tol:state.color ? String(state.colorTol) : "0.16",
       chroma:state.chroma, lightness:state.lightness, aspect:state.aspect,
       sort:state.sort, seed:state.seed ? String(state.seed) : "0", limit:state.limit, offset:state.offset
@@ -3252,25 +3390,46 @@ function updateSimBar() {
   if (!state.similarTo) { bar.style.display = "none"; return; }
   bar.style.display = "inline-flex";
   const lbl = state.similarLabel || state.similarTo.split("/").pop();
-  const modeLbl = state.mode === "visual" ? "CLIP" : "Tags";
+  const modeLbl = state.simMode === "chromatic" ? "Palette"
+    : (state.simMode === "blend" ? "Blend"
+    : (state.mode === "visual" ? "CLIP" : "Tags"));
   document.getElementById("simChip").textContent = `More like (${modeLbl}): ${lbl} ×`;
   document.getElementById("simVal").textContent = state.minSim.toFixed(2);
+  document.querySelectorAll("#simModePills .pill-btn").forEach(b => {
+    b.classList.toggle("active", b.dataset.val === state.simMode);
+  });
+}
+function setSimMode(m) {
+  state.simMode = m || "clip";
+  if (state.simMode === "clip") {
+    state.mode = "visual";
+    document.getElementById("mode").value = "visual";
+    state.minSim = 0.28;
+  } else if (state.simMode === "chromatic") {
+    state.minSim = 0.40;
+  } else if (state.simMode === "blend") {
+    state.minSim = 0.35;
+  }
+  document.getElementById("simSlider").value = String(state.minSim);
+  updateSimBar();
+  onFilterChange();
 }
 function clearSimilar() {
   state.similarTo = "";
   state.similarLabel = "";
+  state.simMode = "clip";
   updateSimBar();
   onFilterChange();
 }
-async function moreLikeThis() {
+async function moreLikeThis(simMode="clip") {
   if (!state.currentItem) return;
   state.similarTo = state.currentItem.rel_path;
   state.similarLabel = state.currentItem.title || state.currentItem.filename;
-  // Default to Visual (CLIP) if user hasn't explicitly chosen; user can flip to Keyword/Tag anytime
+  state.simMode = simMode || "clip";
   state.mode = "visual";
   document.getElementById("mode").value = "visual";
-  state.minSim = 0.28;
-  document.getElementById("simSlider").value = "0.28";
+  state.minSim = state.simMode === "chromatic" ? 0.40 : (state.simMode === "blend" ? 0.35 : 0.28);
+  document.getElementById("simSlider").value = String(state.minSim);
   updateSimBar();
   closeModal();
   switchTab("gallery");
@@ -3592,8 +3751,9 @@ document.addEventListener("keydown", e => {
   if (e.key === "[") { e.preventDefault(); toggleSidebar(); return; }
   if (e.key === "1") { switchTab("gallery"); return; }
   if (e.key === "2") { switchTab("explore"); return; }
-  if (e.key === "3") { switchTab("inbox"); return; }
-  if (e.key === "4") { switchTab("dups"); return; }
+  if (e.key === "3") { switchTab("chromatic"); return; }
+  if (e.key === "4") { switchTab("inbox"); return; }
+  if (e.key === "5") { switchTab("dups"); return; }
 
   const k = e.key.toLowerCase();
   if (k === "b" && (activeTab === "gallery" || activeTab === "inbox" || activeTab === "dups")) {
@@ -3956,6 +4116,8 @@ let activeTab = "gallery";
 function onFilterChange() {
   if (activeTab === "explore") {
     exploreStart();
+  } else if (activeTab === "chromatic") {
+    loadChromatic();
   } else {
     loadImages(true);
   }
@@ -4293,17 +4455,24 @@ function switchTab(tab) {
   activeTab = tab;
   document.getElementById("galleryView").style.display = tab === "gallery" ? "block" : "none";
   document.getElementById("exploreView").style.display = tab === "explore" ? "block" : "none";
+  document.getElementById("chromaticView").style.display = tab === "chromatic" ? "block" : "none";
   document.getElementById("inboxView").style.display = tab === "inbox" ? "block" : "none";
   document.getElementById("dupsView").style.display = tab === "dups" ? "block" : "none";
   const sb = document.getElementById("sidebar");
-  if (sb) sb.style.display = (tab === "gallery" || tab === "explore") ? "" : "none";
+  if (sb) sb.style.display = (tab === "gallery" || tab === "explore" || tab === "chromatic") ? "" : "none";
   document.getElementById("tabGallery").className = tab === "gallery" ? "btn" : "btn sec";
   document.getElementById("tabExplore").className = tab === "explore" ? "btn" : "btn sec";
+  document.getElementById("tabChromatic").className = tab === "chromatic" ? "btn" : "btn sec";
   document.getElementById("tabInbox").className = tab === "inbox" ? "btn" : "btn sec";
   document.getElementById("tabDups").className = tab === "dups" ? "btn" : "btn sec";
   if (tab === "explore") {
     const curKey = JSON.stringify({ q:state.q, mode:state.mode, folder:state.folder, subfolders:state.subfolders, tag:state.tag, similar_to:state.similarTo, min_sim:state.minSim });
     if (!exploreState.sessionId || exploreState.scopeKey !== curKey) exploreStart();
+  }
+  if (tab === "chromatic") {
+    const curKey = JSON.stringify({ q:state.q, folder:state.folder, subfolders:state.subfolders, tag:state.tag, ex:document.getElementById("chromaExclMono")?.checked });
+    if (!chromaState.loaded || chromaState.scopeKey !== curKey) loadChromatic();
+    else renderChromaticCanvas();
   }
   if (tab === "inbox" && document.getElementById("inboxList").children.length === 0) loadInbox(true);
   if (tab === "dups" && document.getElementById("dupsList").children.length === 0) loadDups(true);
@@ -4806,6 +4975,320 @@ async function fileInboxItem(btn, relPath, destFolder) {
   }
 }
 
+// === Chromaticity Plot (CIE 1931 xy / OKLab a-b / OKLCH Hue x L) ===
+const CIE_LOCUS = [
+  [0.1741,0.0050],[0.1740,0.0050],[0.1738,0.0049],[0.1733,0.0048],[0.1726,0.0048],
+  [0.1714,0.0051],[0.1689,0.0069],[0.1644,0.0109],[0.1566,0.0177],[0.1440,0.0297],
+  [0.1241,0.0578],[0.0913,0.1327],[0.0454,0.2950],[0.0082,0.5384],[0.0139,0.7502],
+  [0.0743,0.8338],[0.1547,0.8059],[0.2296,0.7543],[0.3016,0.6923],[0.3731,0.6245],
+  [0.4441,0.5547],[0.5125,0.4866],[0.5752,0.4242],[0.6270,0.3725],[0.6658,0.3340],
+  [0.6915,0.3083],[0.7079,0.2920],[0.7190,0.2809],[0.7260,0.2740],[0.7300,0.2700],
+  [0.7347,0.2653]
+];
+const chromaState = {
+  loaded: false,
+  scopeKey: "",
+  proj: "cie_xy",
+  points: [],
+  total: 0,
+  pick: null,
+  pickHex: null,
+  hoverIdx: -1,
+};
+
+function setChromaProj(p) {
+  chromaState.proj = p;
+  chromaState.pick = null;
+  document.querySelectorAll("#chromaProjPills .pill-btn").forEach(b => b.classList.toggle("active", b.dataset.val === p));
+  renderChromaticCanvas();
+}
+
+async function loadChromatic() {
+  const excl = document.getElementById("chromaExclMono")?.checked ?? true;
+  const st = document.getElementById("chromaStat");
+  st.textContent = "Loading colorimetric coordinates...";
+  const params = new URLSearchParams({
+    folder: state.folder, subfolders: state.subfolders ? "1" : "0",
+    tag: state.tag, q: state.q, exclude_mono: excl ? "1" : "0", max_pts: "14000"
+  });
+  chromaState.scopeKey = JSON.stringify({ q:state.q, folder:state.folder, subfolders:state.subfolders, tag:state.tag, ex:excl });
+  try {
+    const data = await (await fetch("/api/chromatic?" + params)).json();
+    chromaState.points = data.points || [];
+    chromaState.total = data.total || 0;
+    chromaState.loaded = true;
+    const scopeLbl = [state.folder || "All folders", state.tag ? "#" + state.tag : "", state.q ? `"${state.q}"` : ""].filter(Boolean).join(" · ");
+    st.textContent = `${chromaState.points.length.toLocaleString()} of ${chromaState.total.toLocaleString()} plotted (${scopeLbl})`;
+    renderChromaticCanvas();
+    if (chromaState.pick) updateChromaNearest(chromaState.pick.u, chromaState.pick.v);
+  } catch (e) {
+    st.textContent = "Failed to load chromatic data: " + e;
+  }
+}
+
+function _chromaBounds(proj) {
+  if (proj === "cie_xy") return { uMin: 0.0, uMax: 0.78, vMin: 0.0, vMax: 0.86 };
+  if (proj === "oklab_ab") return { uMin: -0.28, uMax: 0.30, vMin: -0.32, vMax: 0.26 };
+  return { uMin: 0, uMax: 360, vMin: 0.0, vMax: 1.0 }; // oklch_hl
+}
+function _ptUV(pt, proj) {
+  if (proj === "cie_xy") return [pt.x, pt.y];
+  if (proj === "oklab_ab") return [pt.a, pt.b];
+  return [pt.H, pt.L];
+}
+
+function renderChromaticCanvas() {
+  const cv = document.getElementById("chromaCanvas");
+  if (!cv) return;
+  const dpr = window.devicePixelRatio || 1;
+  const W = cv.clientWidth || 600;
+  const H = cv.clientHeight || 540;
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) {
+    cv.width = Math.round(W * dpr);
+    cv.height = Math.round(H * dpr);
+  }
+  const ctx = cv.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = "#0b0e14";
+  ctx.fillRect(0, 0, W, H);
+
+  const pad = { l: 42, r: 18, t: 18, b: 34 };
+  const pw = W - pad.l - pad.r;
+  const ph = H - pad.t - pad.b;
+  const proj = chromaState.proj;
+  const B = _chromaBounds(proj);
+  const toX = u => pad.l + ((u - B.uMin) / (B.uMax - B.uMin)) * pw;
+  const toY = v => pad.t + ph - ((v - B.vMin) / (B.vMax - B.vMin)) * ph;
+
+  // Grid + guides
+  ctx.strokeStyle = "#1c222d";
+  ctx.lineWidth = 1;
+  ctx.font = "10px ui-monospace, Menlo, monospace";
+  ctx.fillStyle = "#6c7686";
+
+  if (proj === "cie_xy") {
+    for (let g = 0.1; g <= 0.8; g += 0.1) {
+      const gx = toX(g), gy = toY(g);
+      ctx.beginPath(); ctx.moveTo(gx, pad.t); ctx.lineTo(gx, pad.t + ph); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(pad.l, gy); ctx.lineTo(pad.l + pw, gy); ctx.stroke();
+      ctx.fillText(g.toFixed(1), gx - 8, H - 14);
+      ctx.fillText(g.toFixed(1), 10, gy + 3);
+    }
+    // Spectral locus horseshoe
+    ctx.beginPath();
+    CIE_LOCUS.forEach(([lx, ly], idx) => {
+      if (idx === 0) ctx.moveTo(toX(lx), toY(ly));
+      else ctx.lineTo(toX(lx), toY(ly));
+    });
+    ctx.closePath();
+    ctx.fillStyle = "rgba(255,255,255,0.025)";
+    ctx.fill();
+    ctx.strokeStyle = "#3a4559";
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
+
+    // sRGB gamut triangle
+    const srgb = [[0.64, 0.33], [0.30, 0.60], [0.15, 0.06]];
+    ctx.beginPath();
+    ctx.moveTo(toX(srgb[0][0]), toY(srgb[0][1]));
+    ctx.lineTo(toX(srgb[1][0]), toY(srgb[1][1]));
+    ctx.lineTo(toX(srgb[2][0]), toY(srgb[2][1]));
+    ctx.closePath();
+    ctx.strokeStyle = "rgba(110,168,254,0.45)";
+    ctx.setLineDash([4, 3]);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // D65 whitepoint
+    const wx = toX(0.3127), wy = toY(0.3290);
+    ctx.strokeStyle = "rgba(255,255,255,0.5)";
+    ctx.beginPath(); ctx.moveTo(wx - 5, wy); ctx.lineTo(wx + 5, wy); ctx.moveTo(wx, wy - 5); ctx.lineTo(wx, wy + 5); ctx.stroke();
+    ctx.fillStyle = "#9aa4b2";
+    ctx.fillText("D65", wx + 6, wy - 4);
+    ctx.fillText("CIE x", W / 2 - 14, H - 4);
+    ctx.fillText("y", 14, pad.t + 8);
+  } else if (proj === "oklab_ab") {
+    const ox = toX(0), oy = toY(0);
+    ctx.strokeStyle = "#252c3a";
+    ctx.beginPath(); ctx.moveTo(ox, pad.t); ctx.lineTo(ox, pad.t + ph); ctx.moveTo(pad.l, oy); ctx.lineTo(pad.l + pw, oy); ctx.stroke();
+    for (const r of [0.05, 0.10, 0.15, 0.20, 0.25]) {
+      const rx = (r / (B.uMax - B.uMin)) * pw;
+      const ry = (r / (B.vMax - B.vMin)) * ph;
+      ctx.beginPath();
+      ctx.ellipse(ox, oy, rx, ry, 0, 0, Math.PI * 2);
+      ctx.strokeStyle = "#1f2633";
+      ctx.stroke();
+      ctx.fillStyle = "#6c7686";
+      ctx.fillText(`C=${r.toFixed(2)}`, ox + rx - 14, oy - 3);
+    }
+    ctx.fillStyle = "#9aa4b2";
+    ctx.fillText("OKLab a (-green ↔ +red)", W / 2 - 60, H - 8);
+    ctx.fillText("+b", ox + 5, pad.t + 12);
+    ctx.fillText("-b", ox + 5, pad.t + ph - 6);
+  } else {
+    // OKLCH Hue x Lightness
+    for (let h = 0; h <= 360; h += 60) {
+      const gx = toX(h);
+      ctx.beginPath(); ctx.moveTo(gx, pad.t); ctx.lineTo(gx, pad.t + ph); ctx.stroke();
+      ctx.fillText(h + "°", gx - 8, H - 14);
+    }
+    for (let lv = 0.2; lv <= 0.85; lv += 0.2) {
+      const gy = toY(lv);
+      ctx.beginPath(); ctx.moveTo(pad.l, gy); ctx.lineTo(pad.l + pw, gy); ctx.stroke();
+      ctx.fillText(lv.toFixed(1), 10, gy + 3);
+    }
+    // Hue rainbow bar along bottom
+    for (let px = 0; px < pw; px += 2) {
+      const h = (px / pw) * 360;
+      ctx.fillStyle = `hsl(${h}, 75%, 52%)`;
+      ctx.fillRect(pad.l + px, pad.t + ph + 2, 2, 4);
+    }
+    ctx.fillStyle = "#9aa4b2";
+    ctx.fillText("OKLCH Hue (deg)", W / 2 - 40, H - 3);
+    ctx.fillText("L", 14, pad.t + 8);
+  }
+
+  // Plot image dots
+  const dotR = parseFloat(document.getElementById("chromaDotSize")?.value || "2.5");
+  const pts = chromaState.points;
+  ctx.globalAlpha = pts.length > 6000 ? 0.65 : 0.82;
+  for (let i = 0; i < pts.length; i++) {
+    const pt = pts[i];
+    const [u, v] = _ptUV(pt, proj);
+    const px = toX(u), py = toY(v);
+    if (px < pad.l || px > pad.l + pw || py < pad.t || py > pad.t + ph) continue;
+    ctx.fillStyle = pt.hx;
+    ctx.beginPath();
+    ctx.arc(px, py, dotR, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1.0;
+
+  // Draw active target crosshair
+  if (chromaState.pick) {
+    const cx = toX(chromaState.pick.u), cy = toY(chromaState.pick.v);
+    ctx.strokeStyle = "#ffffff";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 10, 0, Math.PI * 2);
+    ctx.moveTo(cx - 15, cy); ctx.lineTo(cx + 15, cy);
+    ctx.moveTo(cx, cy - 15); ctx.lineTo(cx, cy + 15);
+    ctx.stroke();
+  }
+}
+
+function _canvasEventToUV(e) {
+  const cv = document.getElementById("chromaCanvas");
+  const rect = cv.getBoundingClientRect();
+  const mx = e.clientX - rect.left;
+  const my = e.clientY - rect.top;
+  const pad = { l: 42, r: 18, t: 18, b: 34 };
+  const pw = rect.width - pad.l - pad.r;
+  const ph = rect.height - pad.t - pad.b;
+  const B = _chromaBounds(chromaState.proj);
+  const u = B.uMin + ((mx - pad.l) / pw) * (B.uMax - B.uMin);
+  const v = B.vMin + ((pad.t + ph - my) / ph) * (B.vMax - B.vMin);
+  return { mx, my, u, v, rect, pad, pw, ph, B };
+}
+
+function _chromaDistSq(pt, u, v, proj) {
+  const [pu, pv] = _ptUV(pt, proj);
+  if (proj === "oklch_hl") {
+    let dh = Math.abs(pu - u);
+    if (dh > 180) dh = 360 - dh;
+    const dhn = dh / 180.0;
+    const dl = pv - v;
+    return dhn * dhn + dl * dl;
+  }
+  const du = pu - u, dv = pv - v;
+  return du * du + dv * dv;
+}
+
+function _ptToModalItem(pt) {
+  return {
+    rel_path: pt.rp, folder: pt.f, filename: pt.fn, title: pt.t, thumb_name: pt.th,
+    width: pt.w, height: pt.h, artist: pt.ar, description: pt.d, keywords: pt.kw,
+    dom_hex: pt.hx, mean_L: pt.mL, mean_C: pt.mC, is_mono: pt.mono, palette_json: pt.pal,
+  };
+}
+
+function updateChromaNearest(u, v) {
+  const proj = chromaState.proj;
+  const pts = chromaState.points;
+  if (!pts.length) return;
+  const scored = pts.map((pt, idx) => ({ idx, d2: _chromaDistSq(pt, u, v, proj) }));
+  scored.sort((a, b) => a.d2 - b.d2);
+  const top = scored.slice(0, 36);
+  const lead = pts[top[0].idx];
+  chromaState.pickHex = lead.hx;
+  const hdr = document.getElementById("chromaPickHdr");
+  const coordTxt = proj === "cie_xy" ? `xy=(${u.toFixed(3)}, ${v.toFixed(3)})`
+    : (proj === "oklab_ab" ? `ab=(${u.toFixed(3)}, ${v.toFixed(3)})` : `H=${u.toFixed(0)}°, L=${v.toFixed(2)}`);
+  hdr.innerHTML = `<span class="chroma-dot" style="display:inline-block;background:${lead.hx};vertical-align:middle;margin-right:5px;"></span><b>${top.length} closest</b> to <code>${coordTxt}</code> (nearest: <b>${lead.hx}</b>)`;
+  document.getElementById("chromaToGalleryBtn").style.display = "inline-block";
+
+  const gridEl = document.getElementById("chromaNearestGrid");
+  gridEl.innerHTML = "";
+  top.forEach(({ idx }) => {
+    const pt = pts[idx];
+    const card = document.createElement("div");
+    card.className = "chroma-card";
+    card.title = `${pt.t}\n${pt.f}\n${pt.hx}`;
+    card.innerHTML = `<img loading="lazy" src="/thumbs/${pt.th}" alt="" /><div class="cm"><span class="chroma-dot" style="background:${pt.hx}"></span><span>${pt.t}</span></div>`;
+    card.onclick = () => openModal(_ptToModalItem(pt));
+    gridEl.appendChild(card);
+  });
+}
+
+function filterGalleryFromChromaPick() {
+  if (!chromaState.pickHex) return;
+  setColorFilter(chromaState.pickHex);
+  switchTab("gallery");
+}
+
+(function initChromaticEvents() {
+  const cv = document.getElementById("chromaCanvas");
+  const tip = document.getElementById("chromaTip");
+  if (!cv) return;
+  cv.addEventListener("mousemove", e => {
+    const pts = chromaState.points;
+    if (!pts.length) return;
+    const { mx, my, pad, pw, ph, B } = _canvasEventToUV(e);
+    const proj = chromaState.proj;
+    let bestI = -1, bestPx2 = 14 * 14;
+    for (let i = 0; i < pts.length; i++) {
+      const [pu, pv] = _ptUV(pts[i], proj);
+      const px = pad.l + ((pu - B.uMin) / (B.uMax - B.uMin)) * pw;
+      const py = pad.t + ph - ((pv - B.vMin) / (B.vMax - B.vMin)) * ph;
+      const d2 = (px - mx) * (px - mx) + (py - my) * (py - my);
+      if (d2 < bestPx2) { bestPx2 = d2; bestI = i; }
+    }
+    if (bestI >= 0) {
+      const pt = pts[bestI];
+      tip.style.display = "block";
+      tip.style.left = Math.min(window.innerWidth - 230, e.clientX + 16) + "px";
+      tip.style.top = Math.min(window.innerHeight - 230, e.clientY + 12) + "px";
+      tip.innerHTML = `<img src="/thumbs/${pt.th}" alt="" />` +
+        `<div style="font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${pt.t}</div>` +
+        `<div style="color:var(--muted);font-size:10.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${pt.f}</div>` +
+        `<div style="margin-top:4px;font-family:ui-monospace,monospace;font-size:10px;display:flex;align-items:center;gap:6px;">` +
+        `<span class="chroma-dot" style="background:${pt.hx}"></span>${pt.hx} · xy(${pt.x.toFixed(2)},${pt.y.toFixed(2)}) · L${pt.L.toFixed(2)}</div>`;
+    } else {
+      tip.style.display = "none";
+    }
+  });
+  cv.addEventListener("mouseleave", () => { tip.style.display = "none"; });
+  cv.addEventListener("click", e => {
+    const { u, v } = _canvasEventToUV(e);
+    chromaState.pick = { u, v };
+    renderChromaticCanvas();
+    updateChromaNearest(u, v);
+  });
+  window.addEventListener("resize", () => {
+    if (activeTab === "chromatic") renderChromaticCanvas();
+  });
+})();
+
 document.getElementById("subfolders").checked = state.subfolders;
 loadStats();
 loadImages(true);
@@ -4813,6 +5296,92 @@ loadImages(true);
 </body>
 </html>
 """
+
+async def api_chromatic(request: Request):
+    """Return compact colorimetric coordinates (CIE xy, OKLab a/b/L, hex) for interactive chromaticity plot."""
+    folder = (request.query_params.get("folder") or "").strip()
+    include_subs = request.query_params.get("subfolders", "1") != "0"
+    tag = (request.query_params.get("tag") or "").strip()
+    q = (request.query_params.get("q") or "").strip()
+    exclude_mono = request.query_params.get("exclude_mono", "1") != "0"
+    max_pts = max(500, min(30000, int(request.query_params.get("max_pts", "12000"))))
+
+    conn = get_db()
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='perceptual'").fetchone() is None:
+        conn.close()
+        return JSONResponse({"total": 0, "shown": 0, "points": [], "error": "Perceptual index not built yet."})
+
+    where = ["p.dom_x IS NOT NULL", "p.dom_y IS NOT NULL"]
+    params: list = []
+    if exclude_mono:
+        where.append("p.is_mono = 0")
+    if folder:
+        if include_subs:
+            where.append("(i.folder = ? OR i.folder LIKE ?)")
+            params.extend([folder, folder + "/%"])
+        else:
+            where.append("i.folder = ?")
+            params.append(folder)
+    if tag:
+        where.append("LOWER(i.keywords) LIKE ?")
+        params.append(f"%{tag.lower()}%")
+    if q:
+        tokens = [t.replace('"', "") for t in q.split() if t.strip()]
+        if tokens:
+            fts_q = " AND ".join(f'"{t}"*' for t in tokens)
+            where.append("i.rowid IN (SELECT rowid FROM images_fts WHERE images_fts MATCH ?)")
+            params.append(fts_q)
+
+    rows = conn.execute(
+        f"""SELECT i.rel_path, i.folder, i.filename, i.title, i.thumb_name, i.width, i.height,
+                   i.artist, i.description, i.medium, i.era, i.keywords,
+                   p.dom_x, p.dom_y, p.dom_L, p.dom_a, p.dom_b, p.dom_hex,
+                   p.mean_L, p.mean_C, p.contrast, p.complexity, p.is_mono, p.palette_json
+            FROM images i JOIN perceptual p ON p.rel_path = i.rel_path
+            WHERE {' AND '.join(where)}
+            ORDER BY i.rel_path""",
+        params,
+    ).fetchall()
+    conn.close()
+
+    total = len(rows)
+    if total > max_pts:
+        # Deterministic uniform stride so all folders/hues stay represented
+        idx = np.linspace(0, total - 1, max_pts, dtype=np.int64)
+        rows = [rows[int(k)] for k in idx]
+
+    points = []
+    for r in rows:
+        a_v = float(r["dom_a"] or 0.0)
+        b_v = float(r["dom_b"] or 0.0)
+        C_v = float(np.hypot(a_v, b_v))
+        H_v = float((np.degrees(np.arctan2(b_v, a_v)) + 360.0) % 360.0)
+        points.append({
+            "rp": r["rel_path"],
+            "f": r["folder"],
+            "fn": r["filename"],
+            "t": r["title"] or r["filename"],
+            "th": r["thumb_name"],
+            "w": r["width"],
+            "h": r["height"],
+            "ar": r["artist"] or "",
+            "d": r["description"] or "",
+            "kw": r["keywords"] or "",
+            "x": round(float(r["dom_x"]), 4),
+            "y": round(float(r["dom_y"]), 4),
+            "L": round(float(r["dom_L"] or 0.0), 4),
+            "a": round(a_v, 4),
+            "b": round(b_v, 4),
+            "C": round(C_v, 4),
+            "H": round(H_v, 1),
+            "hx": r["dom_hex"] or "#888888",
+            "mL": round(float(r["mean_L"] or 0.0), 3),
+            "mC": round(float(r["mean_C"] or 0.0), 3),
+            "mono": int(r["is_mono"] or 0),
+            "pal": r["palette_json"] or "[]",
+        })
+    return JSONResponse({"total": total, "shown": len(points), "points": points})
+
 
 async def index(request: Request):
     return HTMLResponse(HTML.replace("__SYNC_HOST__", cfg.sync_host))
@@ -4829,6 +5398,7 @@ app = Starlette(routes=[
     Route("/favicon.ico", serve_favicon),
     Route("/api/stats", api_stats),
     Route("/api/images", api_images),
+    Route("/api/chromatic", api_chromatic),
     Route("/api/similar", api_similar),
     Route("/api/reveal", api_reveal, methods=["POST"]),
     Route("/api/image_png", api_image_png),
