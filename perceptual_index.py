@@ -73,31 +73,43 @@ def linear_rgb_to_cie_xy(rgb: np.ndarray) -> tuple[float, float]:
     return X / denom, Y / denom
 
 
-def _fast_kmeans_oklab(pts: np.ndarray, k: int = 3, iters: int = 6) -> tuple[np.ndarray, np.ndarray]:
-    """Deterministic lightweight k-means in OKLab on [M, 3] pixels."""
+def _fast_kmeans_oklab(pts: np.ndarray, k: int = 3, iters: int = 8, ab_scale: float = 2.2) -> tuple[np.ndarray, np.ndarray]:
+    """Deterministic lightweight k-means in chroma-scaled OKLab on [M, 3] pixels.
+
+    Scaling (a, b) relative to L during assignment prevents complementary hues at
+    similar lightness (e.g., blue sky + warm ochre) from collapsing into a single
+    lightness band and cancelling toward gray. Returned centers are unscaled OKLab.
+    """
     m = pts.shape[0]
     if m == 0:
         return np.zeros((k, 3), dtype=np.float32), np.array([1.0 / k] * k, dtype=np.float32)
-    # Deterministic quantile/spread init: darkest, median-chroma/highest-chroma, lightest
-    L = pts[:, 0]
-    C = np.sqrt(pts[:, 1] ** 2 + pts[:, 2] ** 2)
-    idx0 = int(np.argmax(C))
-    idx1 = int(np.argmin(L))
-    idx2 = int(np.argmax(L))
-    centers = pts[[idx0, idx1, idx2]].copy()
+    scale = np.array([1.0, ab_scale, ab_scale], dtype=np.float32)
+    spts = pts * scale
+    # Deterministic farthest-point seeding starting from highest-chroma pixel (or darkest if mono)
+    C = np.hypot(pts[:, 1], pts[:, 2])
+    idx0 = int(np.argmax(C)) if float(C.max()) > 0.04 else int(np.argmin(pts[:, 0]))
+    chosen = [idx0]
+    min_d2 = np.sum((spts - spts[idx0]) ** 2, axis=1)
+    for _ in range(1, k):
+        nxt = int(np.argmax(min_d2))
+        chosen.append(nxt)
+        d2 = np.sum((spts - spts[nxt]) ** 2, axis=1)
+        min_d2 = np.minimum(min_d2, d2)
+    centers = spts[chosen].copy()
     for _ in range(iters):
-        d2 = np.sum((pts[:, None, :] - centers[None, :, :]) ** 2, axis=2)
+        d2 = np.sum((spts[:, None, :] - centers[None, :, :]) ** 2, axis=2)
         labels = np.argmin(d2, axis=1)
         for ci in range(k):
             mask = labels == ci
             if np.any(mask):
-                centers[ci] = pts[mask].mean(axis=0)
-    d2 = np.sum((pts[:, None, :] - centers[None, :, :]) ** 2, axis=2)
+                centers[ci] = spts[mask].mean(axis=0)
+    d2 = np.sum((spts[:, None, :] - centers[None, :, :]) ** 2, axis=2)
     labels = np.argmin(d2, axis=1)
     weights = np.array([(labels == ci).mean() for ci in range(k)], dtype=np.float32)
+    raw_centers = centers / scale
     # Sort by weight descending
     order = np.argsort(-weights)
-    return centers[order], weights[order]
+    return raw_centers[order], weights[order]
 
 
 def analyze_one(args: tuple[str, str, int | None, int | None]) -> tuple | None:
