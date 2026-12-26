@@ -750,7 +750,8 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="Preview changes without modifying files")
     ap.add_argument("--hydrate", action="store_true", help="Hydrate cloud-only files in target before sniffing/converting")
     ap.add_argument("--force-thumbs", action="store_true", help="Force regeneration of WebP thumbnails in build_index.py")
-    ap.add_argument("--tag", action="store_true", help="Run local VLM semantic_tagger.py (--apply --rename-generic)")
+    ap.add_argument("--tag", action="store_true", help="Run local VLM semantic_tagger.py (--apply --rename-generic --skip-tagged)")
+    ap.add_argument("--skip-tag", action="store_true", help="Skip VLM tagging/renaming even on _Inbox")
     ap.add_argument("--embed", action="store_true", help="Run embed_index.py to update CLIP embeddings")
     ap.add_argument("--dedup", action="store_true", help="Run dedup_scan.py to refresh duplicates.json")
     ap.add_argument("--all", action="store_true", help="Enable --tag, --embed, and --dedup")
@@ -761,6 +762,13 @@ def main():
     if not target.exists():
         print(f"ERROR: target does not exist: {target}", file=sys.stderr)
         sys.exit(1)
+
+    is_inbox = False
+    try:
+        target.relative_to(cfg.inbox_dir.resolve())
+        is_inbox = True
+    except ValueError:
+        is_inbox = False
 
     py = sys.executable
     mode = "DRY RUN" if args.dry_run else "APPLY"
@@ -781,8 +789,13 @@ def main():
 
     flush_log_buffer(log_buf)
 
-    if args.tag or args.all:
-        run_step("[3/5] VLM semantic tagging", [py, str(TOOLS_DIR / "semantic_tagger.py"), args.target, "--apply", "--rename-generic"], args.dry_run)
+    run_tag = (args.tag or args.all or is_inbox) and not args.skip_tag
+    if run_tag:
+        run_step(
+            "[3/5] VLM tagging, AI description & generic rename",
+            [py, str(TOOLS_DIR / "semantic_tagger.py"), args.target, "--apply", "--rename-generic", "--skip-tagged"],
+            args.dry_run,
+        )
     else:
         print("[3/5] VLM semantic tagging: skipped (pass --tag or --all to enable)", flush=True)
 

@@ -26,10 +26,11 @@ GENERIC_PATTERNS = [
     ("pinterest", re.compile(r"^pinterest[_-]?\d+", re.I)),
     ("bluesky_cid", re.compile(r"^bafkrei[a-z0-9]{20,}$", re.I)),
     ("reddit_hash", re.compile(r"^[a-z0-9]{11,15}$")),  # e.g. my7dnseeoddg1, p63du9n7xn0e1 (requires digit below)
-    ("long_hex_uuid", re.compile(r"^[_-]?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,}", re.I)),
+    ("long_hex_uuid", re.compile(r"^[_-]?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|^[0-9a-f]{10,}$|[0-9a-f]{16,}", re.I)),
     ("png_jpeg_gif_img", re.compile(r"^(png|jpe?g|gif|heic|webp)\s+image(\b|[_ -])", re.I)),
     ("file_000", re.compile(r"^file[_-]?\d+", re.I)),
     ("tumblr", re.compile(r"^tumblr_", re.I)),
+    ("whatsapp_social", re.compile(r"^(fb_img|wa\d+|ig_|snapchat[-_]|signal[-_]|wechat[-_]|line[-_]|mvimg[-_]?\d|photo_\d{4}[-_]\d{2})", re.I)),
     ("screenshot", re.compile(r"^(screen[\s+_-]*shot|screenshot|photo\s+on\s+\d)", re.I)),
     ("img_camera", re.compile(r"^(img|dsc|pxl|p\d{4}|att\d{3,})[_-]?\d*", re.I)),
     ("etsy_ebay_cdn", re.compile(r"^(il_\d+x|il_fullxfull|s-l\d+|oip\.|th[-_]\d+)", re.I)),
@@ -37,6 +38,7 @@ GENERIC_PATTERNS = [
     ("twitter_id", re.compile(r"^(?=(?:.*[A-Z]){3})(?=(?:.*[a-z]){2})[A-Za-z0-9_-]{15}$")),
     ("pure_numbers", re.compile(r"^[\d_\-().\s]{1,30}$")),
     ("generic_misc", re.compile(r"^(image|download|untitled|data|unknown|unnamed|pastedgraphic|fullsizerender)(\s*\(\d+\)|\s*[-_]?\d+|\s+copy\d*)?$", re.I)),
+    ("alnum_gibberish", re.compile(r"^[A-Za-z0-9_-]{8,48}$")),
 ]
 
 BOILERPLATE_PREFIXES = [
@@ -63,6 +65,24 @@ def match_generic(stem: str) -> str | None:
             # Must contain at least one digit (avoid pure punctuation)
             if pat.match(stem) and any(c.isdigit() for c in stem):
                 return label
+            continue
+        if label == "alnum_gibberish":
+            if pat.match(stem):
+                digits = sum(c.isdigit() for c in stem)
+                letters = sum(c.isalpha() for c in stem)
+                uppers = sum(c.isupper() for c in stem)
+                lowers = sum(c.islower() for c in stem)
+                # Pure single-token alphanumeric hash/ID (e.g. a8f3k29d, x9k2m4p8q1)
+                if stem.isalnum() and digits >= 3 and letters >= 2:
+                    return label
+                # Mixed-case random CDN/social token (e.g. Gh7kLm2NpQ)
+                if len(stem) >= 10 and uppers >= 3 and lowers >= 2 and digits >= 2 and not re.search(r"[-_][a-z]{4,}", stem):
+                    return label
+                # Underscore/dash-separated numeric/code chunks (e.g. 412345678_987654321_n, A1B2_C3D4)
+                if digits >= 4 and re.match(r"^[A-Za-z0-9]+(?:[_-][A-Za-z0-9]+)+$", stem):
+                    parts = re.split(r"[_-]+", stem)
+                    if all(any(c.isdigit() for c in pt) or len(pt) <= 2 for pt in parts):
+                        return label
             continue
         if pat.search(stem) if label == "long_hex_uuid" else pat.match(stem):
             return label

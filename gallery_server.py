@@ -2150,8 +2150,8 @@ async def api_tools_run(request: Request):
     py = sys.executable
 
     if action == "ingest_inbox":
-        label = "Ingest & Clean _Inbox"
-        cmds = [("Ingest & clean _Inbox", [py, str(TOOLS_DIR / "ingest_pipeline.py"), "_Inbox"])]
+        label = "Ingest & Preflight _Inbox"
+        cmds = [("Ingest & preflight _Inbox (hygiene + tag + rename)", [py, str(TOOLS_DIR / "ingest_pipeline.py"), "_Inbox"])]
     elif action == "index_folder":
         label = f"Index {folder}" + (" (force thumbs)" if force_thumbs else "")
         cmd = [py, str(TOOLS_DIR / "build_index.py"), folder]
@@ -2456,7 +2456,7 @@ HTML = """<!doctype html>
   <div class="tools-wrap">
     <button class="btn sec" id="toolsBtn" onclick="toggleToolsMenu(event)" style="padding:6px 10px;">Tools ▾</button>
     <div class="tools-menu" id="toolsMenu">
-      <button class="tools-item" onclick="runTool('ingest_inbox')"><span>Ingest &amp; Clean _Inbox</span><span class="sub">hygiene</span></button>
+      <button class="tools-item" onclick="runTool('ingest_inbox')"><span>Ingest &amp; Preflight _Inbox</span><span class="sub">hygiene + tag + rename</span></button>
       <button class="tools-item" onclick="runTool('index_folder')"><span id="toolIndexLbl">Index Current Folder</span><span class="sub">SQLite</span></button>
       <button class="tools-item" onclick="runTool('hydrate_index')"><span id="toolHydrateLbl">Hydrate &amp; Index Folder</span><span class="sub">GDrive</span></button>
       <button class="tools-item" onclick="runTool('index_folder', true)"><span id="toolThumbsLbl">Force Rebuild Thumbs</span><span class="sub">EXIF/alpha</span></button>
@@ -2650,7 +2650,8 @@ HTML = """<!doctype html>
   <div style="display:flex;align-items:center;gap:12px;margin-bottom:14px;">
     <h2 style="margin:0;font-size:16px;">_Inbox Auto-Filing Assist (conforms, dedups &amp; live-indexes on Move)</h2>
     <span class="sub" id="inboxStat">Loading _Inbox...</span>
-    <button class="btn sec" style="margin-left:auto" onclick="loadInbox(true)">Refresh Batch</button>
+    <button class="btn sec" style="margin-left:auto" onclick="runTool('ingest_inbox')" title="Run hygiene, dedup, VLM tagging/description &amp; generic rename on _Inbox">Preflight _Inbox</button>
+    <button class="btn sec" onclick="loadInbox(true)">Refresh Batch</button>
   </div>
   <div id="inboxNonImgBar" style="display:none;align-items:center;gap:10px;margin-bottom:12px;padding:8px 12px;border-radius:8px;background:#141820;border:1px solid var(--border);font-size:12px;color:var(--muted);flex-wrap:wrap;"></div>
   <div id="inboxList" style="display:flex;flex-direction:column;gap:14px;"></div>

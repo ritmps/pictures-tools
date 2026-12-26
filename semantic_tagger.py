@@ -13,39 +13,46 @@ import argparse
 import json
 import os
 import re
+import sys
 import tempfile
 import time
 from pathlib import Path
 
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+for _k in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"):
+    os.environ.pop(_k, None)
 
 from PIL import Image
 Image.MAX_IMAGE_PIXELS = 500_000_000
 import pillow_heif
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from config import cfg
+from rename_from_xmp import REDDIT_V0_RE, make_slug, match_generic
+
 pillow_heif.register_heif_opener()
 
-ROOT = Path(".").resolve()
-LOG_DIR = ROOT / "_Tools" / "logs"
+ROOT = cfg.root
+LOG_DIR = cfg.log_dir
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 DEFAULT_MODEL = "mlx-community/Qwen2.5-VL-7B-Instruct-4bit"
 IMAGE_EXTS = {".jpg", ".png", ".gif", ".webp", ".tif", ".heic", ".avif"}
+SKIP_INBOX_SUBS = {"_Inbox/_Duplicates", "_Inbox/_Broken", "_Inbox/_Trash"}
 
-GENERIC_PATTERNS = [
-    re.compile(r"^png image(\s*\(\d+\))?$", re.I),
-    re.compile(r"^file_\d+(\s*\(\d+\))?$", re.I),
-    re.compile(r"^tumblr_", re.I),
-    re.compile(r"^(screenshot|screen shot)", re.I),
-    re.compile(r"^(img|dsc|pxl|p\d{4})[_-]?\d+", re.I),
-    re.compile(r"^[A-Za-z0-9_-]{15}$"),
-    re.compile(r"^[0-9a-f]{16,}$|^[0-9a-f]{8}-[0-9a-f]{4}-", re.I),
-    re.compile(r"^\d{5,}([_-]\w+)?$"),
-    re.compile(r"^(image|download|untitled|data|unknown)(\s*\(\d+\)|\s*[-_]?\d+)?$", re.I),
-]
+
+def is_local(p: Path) -> bool:
+    try:
+        st = p.lstat()
+        return st.st_size > 0 and st.st_blocks > 0
+    except OSError:
+        return False
+
 
 def is_generic_name(stem: str) -> bool:
-    return any(p.match(stem) for p in GENERIC_PATTERNS)
+    return match_generic(stem) is not None
 
 def slugify(text: str, max_len: int = 55) -> str:
     s = re.sub(r"[^a-zA-Z0-9]+", "-", text.lower()).strip("-")
@@ -113,9 +120,9 @@ def main():
     mode_tag = "applied" if args.apply else "dryrun"
     out_jsonl = LOG_DIR / f"semantic_{mode_tag}_{tag}.jsonl"
 
-    # Load already-processed paths for resume support
+    # Load already-processed paths for resume support (only when not checking live XMP via --skip-tagged)
     done_paths = set()
-    if out_jsonl.exists():
+    if not args.skip_tagged and out_jsonl.exists():
         with out_jsonl.open("r", encoding="utf-8") as f:
             for line in f:
                 if not line.strip():
@@ -130,59 +137,136 @@ def main():
 
     all_imgs = []
     for dp, dns, fns in os.walk(target):
-        dns[:] = sorted(d for d in dns if not d.startswith("."))
+        rel_dir = Path(dp).relative_to(ROOT)
+        rel_dir_s = "" if rel_dir == Path(".") else str(rel_dir)
+        if rel_dir_s in SKIP_INBOX_SUBS:
+            dns[:] = []
+            continue
+        dns[:] = sorted(
+            d for d in dns
+            if not d.startswith(".")
+            and (f"{rel_dir_s}/{d}" if rel_dir_s else d) not in SKIP_INBOX_SUBS
+        )
         for fn in sorted(fns):
             if fn.startswith("."):
                 continue
             p = Path(dp) / fn
-            if p.suffix.lower() in IMAGE_EXTS:
+            if p.suffix.lower() in IMAGE_EXTS and is_local(p):
                 rel = str(p.relative_to(ROOT))
                 if rel not in done_paths:
                     all_imgs.append(p)
 
     files = all_imgs[: args.sample] if args.sample > 0 else all_imgs
-    print(f"Target: {args.target} | Remaining: {len(files)} (already done: {len(done_paths)})", flush=True)
+    print(f"Target: {args.target} | Candidates: {len(files)} (resume-skipped: {len(done_paths)})", flush=True)
     if not files:
         print("Nothing to do.", flush=True)
         return
 
-    print(f"Loading local MLX VLM: {args.model}", flush=True)
-    t0 = time.time()
-    from mlx_vlm import load, generate
-    from mlx_vlm.prompt_utils import apply_chat_template
-    from mlx_vlm.utils import load_config
-
-    model, processor = load(args.model)
-    config = load_config(args.model)
-    print(f"Model loaded in {time.time() - t0:.1f}s.", flush=True)
-
     et = None
-    if args.apply:
+    existing_meta: dict[str, dict] = {}
+    if args.apply or args.skip_tagged:
         import exiftool
         et = exiftool.ExifToolHelper()
         et.__enter__()
 
     tagged_ok = 0
     renamed_ok = 0
+    already_ok = 0
     errors = 0
-    start_ts = time.time()
 
     try:
+        # Batch-inspect embedded XMP/IPTC before loading the 7B VLM
+        if et is not None and files:
+            try:
+                ex_batch = et.get_tags(
+                    [str(p) for p in files],
+                    tags=[
+                        "XMP:Creator", "XMP:Title", "XMP:Description",
+                        "IPTC:Caption-Abstract", "XMP:Subject", "IPTC:Keywords",
+                    ],
+                )
+                for p, ex in zip(files, ex_batch):
+                    existing_meta[str(p)] = ex or {}
+            except Exception:
+                pass
+
+        # Fast path: when --skip-tagged is set, skip VLM for files that already have
+        # both description and tags (and rename generic filenames directly from XMP if possible)
+        need_vlm: list[Path] = []
+        with out_jsonl.open("a", encoding="utf-8") as logf:
+            for p in files:
+                ex = existing_meta.get(str(p), {})
+                has_desc = bool(str(ex.get("XMP:Description") or ex.get("IPTC:Caption-Abstract") or "").strip())
+                has_tags = bool(ex.get("XMP:Subject") or ex.get("IPTC:Keywords"))
+                generic_kind = match_generic(p.stem)
+
+                if args.skip_tagged and has_desc and has_tags:
+                    if args.apply and args.rename_generic and generic_kind:
+                        if generic_kind == "reddit_v0_strip":
+                            slug = REDDIT_V0_RE.match(p.stem).group(1).strip("-")[:65]
+                        else:
+                            slug = make_slug(
+                                str(ex.get("XMP:Title") or ""),
+                                str(ex.get("XMP:Description") or ex.get("IPTC:Caption-Abstract") or ""),
+                            )
+                        if slug:
+                            new_name = pick_unique_name(p.parent, slug, p.suffix.lower(), p.name)
+                            if new_name != p.name:
+                                dst = p.with_name(new_name)
+                                try:
+                                    rel = str(p.relative_to(ROOT))
+                                    os.rename(p, dst)
+                                    final_path = str(dst.relative_to(ROOT))
+                                    renamed_ok += 1
+                                    logf.write(json.dumps({
+                                        "path": rel,
+                                        "final_path": final_path,
+                                        "generic_name": True,
+                                        "generic_kind": generic_kind,
+                                        "xmp_written": False,
+                                        "renamed_from_xmp": True,
+                                    }) + "\n")
+                                    logf.flush()
+                                    print(f"[xmp-rename] {rel} -> {final_path}", flush=True)
+                                except OSError as e:
+                                    errors += 1
+                                    print(f"[warn] rename failed for {p.name}: {e}", flush=True)
+                            already_ok += 1
+                            continue
+                        # Generic filename with unusable existing title/desc: fall through to VLM for a clean slug
+                    else:
+                        already_ok += 1
+                        continue
+
+                need_vlm.append(p)
+
+        if not need_vlm:
+            print(
+                f"All {already_ok} file(s) already have description & tags "
+                f"(renamed={renamed_ok}, errors={errors}); skipping VLM load.",
+                flush=True,
+            )
+            return
+
+        print(f"Need VLM: {len(need_vlm)} (already tagged/described: {already_ok}, pre-renamed: {renamed_ok})", flush=True)
+        print(f"Loading local MLX VLM: {args.model}", flush=True)
+        t0 = time.time()
+        from mlx_vlm import load, generate
+        from mlx_vlm.prompt_utils import apply_chat_template
+        from mlx_vlm.utils import load_config
+
+        model, processor = load(args.model)
+        config = load_config(args.model)
+        print(f"Model loaded in {time.time() - t0:.1f}s.", flush=True)
+
+        start_ts = time.time()
         with tempfile.TemporaryDirectory() as td, out_jsonl.open("a", encoding="utf-8") as logf:
             tmp_dir = Path(td)
-            for idx, p in enumerate(files, 1):
+            for idx, p in enumerate(need_vlm, 1):
                 rel = str(p.relative_to(ROOT))
                 folder = str(p.parent.relative_to(ROOT))
                 t1 = time.time()
 
-                # Optionally skip files that already have a rich XMP:Description (e.g., Pinterest ingest)
-                if args.skip_tagged and et is not None:
-                    try:
-                        ex_check = et.get_tags([str(p)], tags=["XMP:Description"])
-                        if ex_check and ex_check[0].get("XMP:Description"):
-                            continue
-                    except Exception:
-                        pass
                 try:
                     proxy = make_proxy(p, tmp_dir, max_dim=args.max_dim)
                     prompt_text = PROMPT_TEMPLATE.format(folder=folder, filename=p.name)
@@ -194,19 +278,22 @@ def main():
                     meta = {"error": str(e)}
                     errors += 1
 
-                generic_flag = is_generic_name(p.stem)
+                generic_kind = match_generic(p.stem)
+                generic_flag = generic_kind is not None
                 final_path = rel
                 xmp_written = False
                 write_err = None
 
                 if args.apply and isinstance(meta, dict) and "error" not in meta and "raw" not in meta:
                     try:
-                        # Read existing tags to preserve non-empty fields & merge keywords
-                        ex_list = et.get_tags(
-                            [str(p)],
-                            tags=["XMP:Creator", "XMP:Title", "XMP:Description", "XMP:Subject", "IPTC:Keywords"],
-                        )
-                        ex = ex_list[0] if ex_list else {}
+                        # Reuse pre-read tags (or fetch fresh if missing) to preserve non-empty fields & merge keywords
+                        ex = existing_meta.get(str(p))
+                        if ex is None:
+                            ex_list = et.get_tags(
+                                [str(p)],
+                                tags=["XMP:Creator", "XMP:Title", "XMP:Description", "IPTC:Caption-Abstract", "XMP:Subject", "IPTC:Keywords"],
+                            )
+                            ex = ex_list[0] if ex_list else {}
 
                         new_kw = []
                         if meta.get("medium"):
@@ -234,7 +321,7 @@ def main():
                             tags_to_set["IPTC:By-line"] = meta["artist"]
                         if meta.get("title") and not ex.get("XMP:Title"):
                             tags_to_set["XMP:Title"] = meta["title"]
-                        if meta.get("description") and not ex.get("XMP:Description"):
+                        if meta.get("description") and not (ex.get("XMP:Description") or ex.get("IPTC:Caption-Abstract")):
                             tags_to_set["XMP:Description"] = meta["description"]
                             tags_to_set["IPTC:Caption-Abstract"] = meta["description"]
                         if merged_kw:
@@ -249,24 +336,31 @@ def main():
                         write_err = str(e)
                         errors += 1
 
-                    # Rename ONLY generic filenames to <slug>.<ext> (no artist prefix)
-                    if args.rename_generic and generic_flag and meta.get("suggested_slug"):
-                        slug = slugify(meta["suggested_slug"], max_len=55)
-                        new_name = pick_unique_name(p.parent, slug, p.suffix.lower(), p.name)
-                        if new_name != p.name:
-                            dst = p.with_name(new_name)
-                            try:
-                                os.rename(p, dst)
-                                final_path = str(dst.relative_to(ROOT))
-                                renamed_ok += 1
-                            except OSError as e:
-                                write_err = f"rename: {e}"
-                                errors += 1
+                    # Rename ONLY generic/random-string filenames to <slug>.<ext> (no artist prefix)
+                    if args.rename_generic and generic_flag:
+                        if generic_kind == "reddit_v0_strip":
+                            slug = REDDIT_V0_RE.match(p.stem).group(1).strip("-")[:65]
+                        elif meta.get("suggested_slug"):
+                            slug = slugify(meta["suggested_slug"], max_len=55)
+                        else:
+                            slug = make_slug(str(meta.get("title") or ""), str(meta.get("description") or "")) or ""
+                        if slug:
+                            new_name = pick_unique_name(p.parent, slug, p.suffix.lower(), p.name)
+                            if new_name != p.name:
+                                dst = p.with_name(new_name)
+                                try:
+                                    os.rename(p, dst)
+                                    final_path = str(dst.relative_to(ROOT))
+                                    renamed_ok += 1
+                                except OSError as e:
+                                    write_err = f"rename: {e}"
+                                    errors += 1
 
                 rec = {
                     "path": rel,
                     "final_path": final_path,
                     "generic_name": generic_flag,
+                    "generic_kind": generic_kind,
                     "xmp_written": xmp_written,
                     "write_err": write_err,
                     "elapsed_s": round(time.time() - t1, 2),
@@ -275,12 +369,12 @@ def main():
                 logf.write(json.dumps(rec) + "\n")
                 logf.flush()
 
-                if idx % 25 == 0 or idx == len(files) or idx <= 5:
+                if idx % 25 == 0 or idx == len(need_vlm) or idx <= 5:
                     elapsed = time.time() - start_ts
                     rate = elapsed / idx
-                    eta_min = (rate * (len(files) - idx)) / 60.0
+                    eta_min = (rate * (len(need_vlm) - idx)) / 60.0
                     print(
-                        f"[{idx}/{len(files)}] ({rate:.1f}s/img, ETA {eta_min:.1f}m) "
+                        f"[{idx}/{len(need_vlm)}] ({rate:.1f}s/img, ETA {eta_min:.1f}m) "
                         f"tagged={tagged_ok} renamed={renamed_ok} err={errors} | {final_path}",
                         flush=True,
                     )
@@ -288,7 +382,7 @@ def main():
         if et is not None:
             et.__exit__(None, None, None)
 
-    print(f"\nDONE: processed={len(files)}, tagged={tagged_ok}, renamed={renamed_ok}, errors={errors}", flush=True)
+    print(f"\nDONE: vlm_processed={len(need_vlm)}, already_ok={already_ok}, tagged={tagged_ok}, renamed={renamed_ok}, errors={errors}", flush=True)
     print(f"Log: {out_jsonl}", flush=True)
 
 if __name__ == "__main__":
