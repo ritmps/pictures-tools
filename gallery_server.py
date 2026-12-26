@@ -2467,7 +2467,14 @@ HTML = """<!doctype html>
   .modal-inner { background:#14171e; border:1px solid var(--border); border-radius:14px; max-width:1180px; max-height:90vh; width:100%; display:grid; grid-template-columns:1.45fr 1fr; overflow:hidden; box-shadow:0 24px 64px rgba(0,0,0,.75); }
   @media (max-width:860px){ .modal-inner { grid-template-columns:1fr; max-height:94vh; overflow-y:auto; } }
   .modal-img { background:#080a0d; display:flex; align-items:center; justify-content:center; max-height:90vh; overflow:hidden; padding:10px; }
-  .modal-img img { max-width:100%; max-height:86vh; object-fit:contain; border-radius:6px; }
+  .modal-img img { max-width:100%; max-height:86vh; object-fit:contain; border-radius:6px; cursor:zoom-in; }
+  .lightbox { position:fixed; inset:0; background:rgba(4,6,10,.96); z-index:75; display:none; align-items:center; justify-content:center; overflow:auto; padding:16px; }
+  .lightbox.open { display:flex; }
+  .lightbox.actual { align-items:flex-start; justify-content:flex-start; }
+  .lightbox img { max-width:96vw; max-height:94vh; object-fit:contain; border-radius:4px; cursor:zoom-in; box-shadow:0 16px 48px rgba(0,0,0,.85); }
+  .lightbox.actual img { max-width:none; max-height:none; cursor:zoom-out; margin:auto; }
+  .lightbox-bar { position:fixed; top:12px; right:16px; z-index:76; display:flex; gap:8px; align-items:center; }
+  .lightbox-bar .btn { background:rgba(20,24,32,.88); backdrop-filter:blur(8px); }
   .modal-info { padding:20px 22px 16px; overflow-y:auto; display:flex; flex-direction:column; gap:14px; border-left:1px solid #202531; }
   .modal-head { display:flex; align-items:flex-start; justify-content:space-between; gap:10px; }
   .modal-info h2 { margin:0; font-size:18px; font-weight:650; line-height:1.25; letter-spacing:-.01em; }
@@ -2820,7 +2827,7 @@ HTML = """<!doctype html>
 </div>
 <div class="modal" id="modal">
   <div class="modal-inner" onclick="event.stopPropagation()">
-    <div class="modal-img"><img id="mImg" /></div>
+    <div class="modal-img"><img id="mImg" title="Click to view full size (Z)" onclick="openLightbox()" /></div>
     <div class="modal-info">
       <div class="modal-head">
         <div style="min-width:0;">
@@ -2895,6 +2902,15 @@ HTML = """<!doctype html>
       </div>
     </div>
   </div>
+</div>
+<div class="lightbox" id="lightbox" onclick="closeLightbox()">
+  <div class="lightbox-bar" onclick="event.stopPropagation()">
+    <span id="lbDim" style="font-size:11.5px;color:#b8c2d1;font-family:ui-monospace,monospace;background:rgba(20,24,32,.82);padding:4px 8px;border-radius:6px;"></span>
+    <button class="btn sec" id="lbZoomBtn" style="padding:5px 10px;font-size:12px;" onclick="toggleLightboxZoom()">1:1 Actual</button>
+    <a class="btn sec" id="lbRawLink" target="_blank" rel="noopener" style="padding:5px 10px;font-size:12px;text-decoration:none;">Raw ↗</a>
+    <button class="btn sec" style="padding:5px 10px;font-size:12px;" onclick="closeLightbox()">Close (Esc)</button>
+  </div>
+  <img id="lbImg" onclick="event.stopPropagation(); toggleLightboxZoom();" title="Click to toggle Fit / 1:1 Actual Size" />
 </div>
 <div class="modal" id="helpModal" onclick="toggleHelp(false)">
   <div class="modal-inner" onclick="event.stopPropagation()" style="max-width:680px;display:block;padding:20px 22px;">
@@ -3700,8 +3716,32 @@ function stepModal(delta) {
     openModal(state.items[next], next);
   }
 }
+function openLightbox() {
+  if (!state.currentItem) return;
+  const lb = document.getElementById("lightbox");
+  const lbImg = document.getElementById("lbImg");
+  const rawUrl = "/raw/" + encodeRelPath(state.currentItem.rel_path);
+  lb.classList.remove("actual");
+  lbImg.src = rawUrl;
+  document.getElementById("lbRawLink").href = rawUrl;
+  document.getElementById("lbZoomBtn").textContent = "1:1 Actual";
+  document.getElementById("lbDim").textContent = state.currentItem.width
+    ? `${state.currentItem.width} × ${state.currentItem.height}`
+    : "";
+  lb.classList.add("open");
+}
+function closeLightbox() {
+  const lb = document.getElementById("lightbox");
+  lb.classList.remove("open", "actual");
+}
+function toggleLightboxZoom() {
+  const lb = document.getElementById("lightbox");
+  const isActual = lb.classList.toggle("actual");
+  document.getElementById("lbZoomBtn").textContent = isActual ? "Fit Screen" : "1:1 Actual";
+}
 document.getElementById("modal").onclick = closeModal;
 document.addEventListener("keydown", e => {
+  const lbOpen = document.getElementById("lightbox").classList.contains("open");
   const helpOpen = document.getElementById("helpModal").classList.contains("open");
   const toolsOpen = document.getElementById("toolsModal").classList.contains("open");
   const modalOpen = document.getElementById("modal").classList.contains("open");
@@ -3710,6 +3750,7 @@ document.addEventListener("keydown", e => {
 
   if (e.key === "Escape") {
     e.preventDefault();
+    if (lbOpen) { closeLightbox(); return; }
     const tm = document.getElementById("toolsMenu");
     const pm = document.getElementById("postMenu");
     if (tm && tm.classList.contains("open")) { tm.classList.remove("open"); return; }
@@ -3734,8 +3775,10 @@ document.addEventListener("keydown", e => {
 
   if (modalOpen) {
     const k = e.key.toLowerCase();
-    if (e.key === "ArrowLeft" || k === "h") { e.preventDefault(); stepModal(-1); }
-    else if (e.key === "ArrowRight" || k === "l") { e.preventDefault(); stepModal(1); }
+    if (e.key === "ArrowLeft" || k === "h") { e.preventDefault(); stepModal(-1); if (lbOpen) openLightbox(); }
+    else if (e.key === "ArrowRight" || k === "l") { e.preventDefault(); stepModal(1); if (lbOpen) openLightbox(); }
+    else if (k === "z" && state.currentItem) { e.preventDefault(); if (lbOpen) closeLightbox(); else openLightbox(); }
+    else if (lbOpen) { return; }
     else if (k === "e" && state.currentItem) { e.preventDefault(); openMetaEditor(); }
     else if (k === "t" && state.currentItem) { e.preventDefault(); const inp = document.getElementById("mAddTagInput"); if (inp) { inp.focus(); inp.select(); } }
     else if (k === "r" && state.currentItem) { e.preventDefault(); renameCurrentItem(); }
