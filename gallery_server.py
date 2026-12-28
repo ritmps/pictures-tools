@@ -1507,6 +1507,43 @@ async def api_item_retag(request: Request):
         raise HTTPException(500, f"VLM re-tag failed: {err}")
     return JSONResponse(json.loads(out_lines[-1]))
 
+async def api_item_upscale(request: Request):
+    """Run local Apple Silicon MPS tiled AI upscaler (spandrel) on a single image."""
+    body = await request.json()
+    rel_path = (body.get("rel_path") or "").strip()
+    model = (body.get("model") or "art").strip().lower()
+    scale = int(body.get("scale") or 2)
+    if not rel_path:
+        raise HTTPException(400, "rel_path required")
+    if model not in ("art", "anime"):
+        raise HTTPException(400, "model must be 'art' or 'anime'")
+    if scale not in (2, 4):
+        raise HTTPException(400, "scale must be 2 or 4")
+    p = (ROOT / rel_path).resolve()
+    if not str(p).startswith(str(ROOT)) or not p.is_file():
+        raise HTTPException(404, "Image not found")
+
+    cmd = [sys.executable, str(TOOLS_DIR / "upscale_image.py"), rel_path, "--model", model, "--scale", str(scale)]
+    import asyncio
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        cwd=str(ROOT),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, stderr = await proc.communicate()
+    out_lines = [ln for ln in stdout.decode("utf-8", errors="replace").splitlines() if ln.strip().startswith("{")]
+    if proc.returncode != 0 or not out_lines:
+        if out_lines:
+            try:
+                err_obj = json.loads(out_lines[-1])
+                raise HTTPException(400, err_obj.get("error") or "Upscale failed")
+            except json.JSONDecodeError:
+                pass
+        err = (stderr.decode("utf-8", errors="replace") or stdout.decode("utf-8", errors="replace"))[-300:]
+        raise HTTPException(500, f"Upscale failed: {err}")
+    return JSONResponse(json.loads(out_lines[-1]))
+
 def _ensure_dup_ignored_table(conn: sqlite3.Connection):
     conn.execute("""
         CREATE TABLE IF NOT EXISTS dup_ignored (
@@ -2894,6 +2931,16 @@ HTML = """<!doctype html>
           <button class="btn sec" id="mRenameBtn" onclick="renameCurrentItem()">Rename<span class="kbd-mini">R</span></button>
           <button class="btn sec" id="mAutoRenameBtn" onclick="autoRenameCurrentItem()" title="Auto-rename file from Title / Artist / Description (A)">Auto-Rename<span class="kbd-mini">A</span></button>
           <button class="btn sec" id="mRetagBtn" onclick="retagCurrentItem()" title="Re-run local Qwen2.5-VL tagger on this image (V)">Re-tag VLM<span class="kbd-mini">V</span></button>
+          <div class="tools-wrap">
+            <button class="btn sec" id="mUpscaleBtn" onclick="toggleUpscaleMenu(event)" title="AI Super-Resolution (spandrel on Apple Silicon MPS)">Upscale ▾</button>
+            <div class="tools-menu" id="upscaleMenu" style="bottom:calc(100% + 6px);top:auto;left:0;right:auto;min-width:225px;">
+              <button class="tools-item" onclick="upscaleCurrentItem('art', 2)"><span>2× Art / Photo</span><span class="sub">NMKD-Siax</span></button>
+              <button class="tools-item" onclick="upscaleCurrentItem('art', 4)"><span>4× Art / Photo</span><span class="sub">NMKD-Siax</span></button>
+              <div class="tools-sep"></div>
+              <button class="tools-item" onclick="upscaleCurrentItem('anime', 2)"><span>2× Illustration / Cel</span><span class="sub">RealESRGAN</span></button>
+              <button class="tools-item" onclick="upscaleCurrentItem('anime', 4)"><span>4× Illustration / Cel</span><span class="sub">RealESRGAN</span></button>
+            </div>
+          </div>
           <button class="btn sec" style="margin-left:auto;" onclick="closeModal()">Close<span class="kbd-mini">Esc</span></button>
         </div>
 
@@ -3753,8 +3800,10 @@ document.addEventListener("keydown", e => {
     if (lbOpen) { closeLightbox(); return; }
     const tm = document.getElementById("toolsMenu");
     const pm = document.getElementById("postMenu");
+    const um = document.getElementById("upscaleMenu");
     if (tm && tm.classList.contains("open")) { tm.classList.remove("open"); return; }
     if (pm && pm.classList.contains("open")) { pm.classList.remove("open"); return; }
+    if (um && um.classList.contains("open")) { um.classList.remove("open"); return; }
     if (toolsOpen) { closeToolsModal(); return; }
     if (helpOpen) { toggleHelp(false); return; }
     if (modalOpen) {
@@ -4152,6 +4201,50 @@ async function retagCurrentItem() {
   } else {
     document.getElementById("mPostHint").textContent = "";
     alert("Re-tag failed: " + await r.text());
+  }
+}
+
+function toggleUpscaleMenu(e) {
+  e.stopPropagation();
+  const um = document.getElementById("upscaleMenu");
+  const pm = document.getElementById("postMenu");
+  if (pm) pm.classList.remove("open");
+  um.classList.toggle("open");
+}
+document.addEventListener("click", () => {
+  const um = document.getElementById("upscaleMenu");
+  if (um) um.classList.remove("open");
+});
+
+async function upscaleCurrentItem(model="art", scale=2) {
+  if (!state.currentItem) return;
+  const um = document.getElementById("upscaleMenu");
+  if (um) um.classList.remove("open");
+  const btn = document.getElementById("mUpscaleBtn");
+  const origLbl = btn.textContent;
+  btn.disabled = true; btn.textContent = `Upscaling ${scale}×...`;
+  document.getElementById("mPostHint").textContent = `Running ${scale}× ${model === "anime" ? "RealESRGAN-anime" : "NMKD-Siax"} on MPS...`;
+  try {
+    const r = await fetch("/api/item/upscale", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ rel_path: state.currentItem.rel_path, model, scale }),
+    });
+    if (r.ok) {
+      const res = await r.json();
+      state.currentItem.width = res.new_w;
+      state.currentItem.height = res.new_h;
+      const bust = "?t=" + Date.now();
+      document.getElementById("mImg").src = "/raw/" + encodeRelPath(state.currentItem.rel_path) + bust;
+      document.getElementById("mArtist").textContent = [state.currentItem.artist, state.currentItem.medium, state.currentItem.era, `${res.new_w}×${res.new_h}`].filter(Boolean).join(" · ");
+      const archNote = res.archived ? " (original archived)" : "";
+      document.getElementById("mPostHint").textContent = `Upscaled ${res.old_w}×${res.old_h} → ${res.new_w}×${res.new_h} in ${res.elapsed_s}s${archNote} ✓`;
+    } else {
+      document.getElementById("mPostHint").textContent = "";
+      alert("Upscale failed: " + await r.text());
+    }
+  } finally {
+    btn.disabled = false; btn.textContent = origLbl;
   }
 }
 
@@ -5453,6 +5546,7 @@ app = Starlette(routes=[
     Route("/api/item/meta", api_item_meta, methods=["POST"]),
     Route("/api/item/rename", api_item_rename, methods=["POST"]),
     Route("/api/item/retag", api_item_retag, methods=["POST"]),
+    Route("/api/item/upscale", api_item_upscale, methods=["POST"]),
     Route("/api/batch/tags", api_batch_tags, methods=["POST"]),
     Route("/api/batch/relocate", api_batch_relocate, methods=["POST"]),
     Route("/api/duplicates", api_duplicates),
