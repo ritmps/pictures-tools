@@ -2548,7 +2548,7 @@ HTML = """<!doctype html>
   @media (max-width:900px){ .analysis-grid { grid-template-columns:1fr; } }
   .metric-row { display:flex; justify-content:space-between; padding:4px 0; border-bottom:1px solid #1e242c; font-size:12.5px; }
   .tools-wrap { position:relative; display:inline-block; }
-  .tools-menu { position:absolute; right:0; top:calc(100% + 6px); min-width:255px; background:var(--card); border:1px solid var(--border); border-radius:10px; padding:6px; box-shadow:0 12px 32px rgba(0,0,0,.55); display:none; z-index:40; }
+  .tools-menu { position:absolute; right:0; top:calc(100% + 6px); min-width:255px; max-width:92vw; max-height:calc(100dvh - 84px); overflow-y:auto; -webkit-overflow-scrolling:touch; overscroll-behavior:contain; background:var(--card); border:1px solid var(--border); border-radius:10px; padding:6px; box-shadow:0 12px 32px rgba(0,0,0,.55); display:none; z-index:40; }
   .tools-menu.open { display:flex; flex-direction:column; gap:3px; }
   .tools-item { background:transparent; color:var(--text); border:none; border-radius:7px; padding:8px 10px; text-align:left; font-size:12.5px; cursor:pointer; display:flex; justify-content:space-between; align-items:center; gap:8px; }
   .tools-item:hover { background:#1e242c; color:var(--accent); }
