@@ -5,13 +5,13 @@ A fast, taxonomy-agnostic local curation and exploration toolkit for personal or
 ![Pictures Gallery Browser with OKLab Perceptual Sidebar](assets/screenshot-gallery.jpg)
 
 ## Highlights
-- **Dark Masonry Browser** (`http://127.0.0.1:8765`) with stable shortest-column layout (zero scroll reshuffling), infinite scroll, and collapsible left sidebar (`[`).
-- **Dual Search:** Full-text SQLite FTS5 (`Keyword / Tag`) + 512-D **CLIP** natural-language visual search (`Visual (CLIP)`) + **More Like This** (`m`).
-- **OKLab Perceptual & Color Explorer:** Interactive 2D Hue × Lightness color canvas + OKLab $\Delta E$ tolerance slider, Chroma (`B&W / Color / Vivid`), Lightness key (`Dark / Mid / Light`), Aspect (`Wide / Square / Tall`), Complexity (`Minimal ↔ Dense`), and CLIP Centroid Typicality (`Prototypical ↔ Outliers`).
+- **Dark Masonry Browser** (`http://127.0.0.1:8765`, localhost-only by default; set `PICTURES_BIND_ALL=1` for LAN/Tailscale) with stable shortest-column layout (zero scroll reshuffling), infinite scroll, collapsible left sidebar (`[`), mobile-scrollable Tools menu, and full-size **Lightbox** (`Z`) with **1:1 actual-pixel zoom**.
+- **Multi-Modal Search & Similarity:** Full-text SQLite FTS5 (`Keyword / Tag`), 512-D **CLIP** natural-language visual search (`Visual (CLIP)`), and **More Like This** (`m`) / **Match Palette** with a 3-way **`CLIP` / `Palette` / `Blend`** sidebar toggle (weighted symmetric Chamfer OKLab ΔE across 3-swatch palettes).
+- **Chromaticity Plot (`3`) & OKLab Perceptual Explorer:** Interactive **CIE 1931 *xy*** (2° spectral locus, sRGB gamut triangle, D65 whitepoint), **OKLab *(a, b)***, and **OKLCH *Hue × Lightness*** scatter plots with hover previews and click-to-find-nearest; plus sidebar Hue × Lightness canvas, Chroma (`B&W / Color / Vivid`), Lightness key (`Dark / Mid / Light`), Aspect, Complexity, and CLIP Centroid Typicality.
 - **2AFC Guided Explore (`2`):** Keyboard-driven paired comparison (`a` Left, `s` Neither, `d` Right, `z` Undo, `g` Show Matches) steering through 512-D CLIP space with 2D PCA trajectory analysis.
-- **Inbox / Auto-File (`3`):** Drops new images into `_Inbox/`, suggests top-4 destination folders with visual match thumbnails pulled from each candidate folder, and conforms/dedups/indexes on Move.
-- **CLIP-Gated Visual Deduplication (`4`):** Exact all-pairs 64-bit pHash scan with CLIP similarity gating and persistent **Not Duplicates (Keep All)** memory.
-- **Live Detail Curation & Multi-Select:** Inline Title/Artist/Description editing (`e`), `+ Tag` (`t`) / `×` tag removal, manual `Rename` (`r`), `Auto-Rename` from metadata (`a`), single-image local VLM `Re-tag` (`v`), and `Option`/`⌘`+Click multi-select for batch tagging & moving.
+- **Inbox Preflight & Auto-File (`4`):** Mandatory `_Inbox` preflight runs extension hygiene, master archival, dedup, local VLM tagging/AI descriptions (when missing), and random-string/generic filename renaming before CLIP-assisted filing.
+- **CLIP-Gated Visual Deduplication (`5`):** Exact all-pairs 64-bit pHash scan with CLIP similarity gating and persistent **Not Duplicates (Keep All)** memory.
+- **Live Detail Curation, AI Upscaling & Multi-Select:** Inline Title/Artist/Description editing (`e`), `+ Tag` (`t`) / `×` tag removal, manual `Rename` (`r`), `Auto-Rename` (`a`), single-image local VLM `Re-tag` (`v`), local Apple Silicon MPS tiled AI **Upscale** (`2× / 4×` via `spandrel` with `4x_NMKD-Siax_200k` and `RealESRGAN_x4plus_anime_6B`, archiving originals and preserving XMP/IPTC), and `Option`/`⌘`+Click multi-select for batch tagging & moving.
 - **Analysis Artifacts:** 12k × 12k 2D UMAP visual atlases (`clip_atlas.py`) and Mathematica / GraphML folder-centroid semantic networks (`export_centroid_graph.py`).
 
 ---
@@ -136,9 +136,10 @@ Double-clicking the app starts `gallery_server.py` if needed and opens `http://1
 | `gallery_server.py` | Local dark masonry web server, search, sidebar filters, Inbox, Dups, 2AFC Explore, and Tools runner |
 | `build_index.py <dir> [--force-thumbs]` | Incrementally builds `index.sqlite` (FTS5) and 480px EXIF-transposed WebP thumbnails |
 | `embed_index.py` | Computes 512-D CLIP embeddings (`embeddings.npz`) and folder centroids (`folder_centroids.npz`) |
-| `perceptual_index.py [--force]` | Computes OKLab 3-color palettes, CIE $xy$, lightness, chroma, complexity, and aspect (`perceptual.npz` + SQLite) |
+| `perceptual_index.py [--force]` | Computes chroma-scaled OKLab 3-color palettes, CIE $xy$, lightness, chroma, complexity, and aspect (`perceptual.npz` + SQLite) |
+| `upscale_image.py <path> [--model art\|anime] [--scale 2\|4]` | Local MPS/CUDA tiled AI super-resolution via `spandrel` (`4x_NMKD-Siax_200k` / `RealESRGAN_x4plus_anime_6B`), archiving originals and preserving XMP/IPTC |
 | `dedup_scan.py [--phash-max 4] [--min-clip 0.85]` | All-pairs 64-bit pHash + CLIP-gated duplicate clustering (`duplicates.json`) |
-| `ingest_pipeline.py <dir> [--dry-run]` | Normalizes extensions, sniffs extensionless files, archives HDR/RAW/PSD/PDF/Video/Audio masters with PNG proxies, and dedups `_Inbox` |
+| `ingest_pipeline.py <dir> [--dry-run]` | Normalizes extensions, sniffs extensionless files, archives HDR/RAW/PSD/PDF/Video/Audio masters, dedups, and runs mandatory VLM tagging/description/generic-renaming on `_Inbox` |
 | `semantic_tagger.py` / `repair_untagged.py` / `retag_single.py` | Local Apple Silicon MLX VLM (`Qwen2.5-VL`) XMP/IPTC taggers |
 | `stamp_folder_xmp.py` / `rename_from_xmp.py` | Batch folder-hierarchy XMP stamping and metadata-based generic filename renaming |
 | `clip_atlas.py` / `export_centroid_graph.py` | 2D UMAP micro-thumbnail atlases and Mathematica/GraphML centroid network exporters |
